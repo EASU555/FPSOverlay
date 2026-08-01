@@ -1094,7 +1094,11 @@
 - [x] 独立窗口使用独立 Win32 HWND；关闭、打开文件和打开文件夹操作只作用于报告窗口。
 - [x] 报告窗口包含游戏/PID/时长、六项核心指标、FPS 趋势、实际/估算用电量、功耗覆盖率和 CSV 路径。
 - [x] 无功耗样本时显示 N/A；覆盖率低于 80% 时显示提示；估算用电量保留“估算”标识。
-- [x] Release 首次编译通过；版本号更新为 v1.10.52 后需要重新执行 Release 和 FPSOVERLAY_UI_QA。
+- [x] v1.10.52 Release 以 /W4 /permissive- /Zi 编译通过，未输出编译警告；产物版本为 1.10.52.0。
+- [x] v1.10.52 FPSOVERLAY_UI_QA 以 /W4 /permissive- /Zi 编译通过，启动后保持响应 5 秒；内置自检通过，测试脚本随后停止 QA 进程。
+- [x] 发布目录已同步 overlay.exe、版本化 EXE、两个运行库 DLL、Windows ZIP 和源码 ZIP；overlay.exe 与版本化 EXE SHA256 为 8C183D0A94708AA141B0629E38212FD7238C3721A74DD9A88481E772A6D3C311。
+- [x] Windows ZIP SHA256 为 9794125D782A5712D6E6BE98A4397EA4F0F68C88D26A191341D79772B431E36B；源码 ZIP 与当前版本源代码.zip SHA256 为 A7A35695DA6EA7F9ADE0CFBEC0AEE2B606C1EB6B1BF807CE1657191A474C454C。
+- [x] 正式 Release 未启动；仅运行 FPSOVERLAY_UI_QA。
 - [ ] 使用 FPSOVERLAY_UI_QA 触发一份不少于 30 秒的模拟/实测会话，确认报告窗口出现时主 Overlay 和主设置窗口不被切换或关闭。
 - [ ] 在独立窗口中点击关闭、打开记录文件夹和打开记录文件，确认主程序仍保持运行。
 - [ ] 检查窗口缩放、最大化和高 DPI，确认会话信息、指标卡、FPS 趋势、详情和按钮没有遮挡。

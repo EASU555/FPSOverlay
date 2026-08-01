@@ -34,9 +34,14 @@
   - `overlay_v1.10.49_20260722-1857.exe`
   - `overlay_v1.10.50_20260801-1338.exe`
   - `overlay_v1.10.51_20260801-1625.exe`
+  - `overlay_v1.10.52_20260801-1646.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
-- v1.10.52 发布程序和 ZIP 的 SHA256 在最终 Release 构建后补录。
+  - `FPSOverlay-v1.10.52-windows-x64.zip`
+  - `FPSOverlay-v1.10.52-source.zip`
+- v1.10.52 发布程序 SHA256：`8C183D0A94708AA141B0629E38212FD7238C3721A74DD9A88481E772A6D3C311`
+- v1.10.52 Windows ZIP SHA256：`9794125D782A5712D6E6BE98A4397EA4F0F68C88D26A191341D79772B431E36B`
+- v1.10.52 源代码 ZIP SHA256：`A7A35695DA6EA7F9ADE0CFBEC0AEE2B606C1EB6B1BF807CE1657191A474C454C`
 - 发布目录根部 `overlay.exe` 将同步为 `v1.10.52`。
 - 最近归档：`旧版本归档\2026-08-01_游戏报告独立窗口修复前_v1.10.51`
 
@@ -46,7 +51,8 @@
 - GameSessionReportFeature 消费打开请求后创建独立的 WS_EX_APPWINDOW Win32 窗口，主程序继续保持 Overlay 模式，报告窗口关闭不会结束主程序。
 - 独立窗口使用报告快照绘制会话信息、六项核心指标、FPS 趋势、用电量、功耗覆盖率和 CSV 操作按钮；设置页的历史表与完整曲线仍然保留。
 - 窗口仅使用现有 SessionData，不主动查询硬件；CSV 继续沿用后台写入线程。关闭功能会丢弃未完成会话并隐藏报告窗口。
-- v1.10.52 Release 与 FPSOVERLAY_UI_QA 需在最终构建后补录 SHA256 和实机窗口测试结果；正式 Release 不启动。
+- v1.10.52 Release 与 FPSOVERLAY_UI_QA 已以 /W4 /permissive- /Zi 编译通过；Release 产物 SHA256 为 8C183D0A94708AA141B0629E38212FD7238C3721A74DD9A88481E772A6D3C311，Windows ZIP 为 9794125D782A5712D6E6BE98A4397EA4F0F68C88D26A191341D79772B431E36B，源码 ZIP 为 A7A35695DA6EA7F9ADE0CFBEC0AEE2B606C1EB6B1BF807CE1657191A474C454C。
+- QA 启动后保持响应 5 秒并通过内置自检；正式 Release 未启动。独立报告窗口仍需用户在真实游戏结束后确认视觉和按钮行为。
 
 ## v1.10.50 视频全屏与普通全屏区分
 
