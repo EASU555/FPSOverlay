@@ -2056,7 +2056,7 @@ private:
         const int detailHeight = Scale(94, dpi);
         const int detailTop = height - margin - footerHeight - gap - detailHeight;
         const int chartBottom = detailTop - gap;
-        const int chartHeight = (std::max)(Scale(180, dpi), chartBottom - y);
+        const int chartHeight = (std::max)(1, chartBottom - y);
         RECT chart = {margin, y, width - margin, y + chartHeight};
         DrawFpsChart(dc, chart, dpi);
 

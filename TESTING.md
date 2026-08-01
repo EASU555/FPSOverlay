@@ -1096,8 +1096,8 @@
 - [x] 无功耗样本时显示 N/A；覆盖率低于 80% 时显示提示；估算用电量保留“估算”标识。
 - [x] v1.10.52 Release 以 /W4 /permissive- /Zi 编译通过，未输出编译警告；产物版本为 1.10.52.0。
 - [x] v1.10.52 FPSOVERLAY_UI_QA 以 /W4 /permissive- /Zi 编译通过，启动后保持响应 5 秒；内置自检通过，测试脚本随后停止 QA 进程。
-- [x] 发布目录已同步 overlay.exe、版本化 EXE、两个运行库 DLL、Windows ZIP 和源码 ZIP；overlay.exe 与版本化 EXE SHA256 为 BB71864D1463D6D2695F4439E6B56EE6CE0EE7AA301B588E81CF1D29036600AE。
-- [x] Windows ZIP SHA256 为 EBE352494EFB77EA24426E97F0313FC4B78357C0A65FB4331A83DC94224A6FF8；源码 ZIP 与当前版本源代码.zip 已重新生成并在交付时核对。
+- [x] 发布目录已同步 overlay.exe、版本化 EXE、两个运行库 DLL、Windows ZIP 和源码 ZIP；overlay.exe 与版本化 EXE SHA256 为 5466BD9A28AFA474C3196FFCDA0CDE36F585A422946876A716173023074CF14E。
+- [x] Windows ZIP SHA256 为 0C2503558F61A023067788C3738B71F0DC6C8EA800821B88D40F6150B25F7D59；源码 ZIP 与当前版本源代码.zip 已重新生成并在交付时核对。
 - [x] 正式 Release 未启动；仅运行 FPSOVERLAY_UI_QA。
 - [ ] 使用 FPSOVERLAY_UI_QA 触发一份不少于 30 秒的模拟/实测会话，确认报告窗口出现时主 Overlay 和主设置窗口不被切换或关闭。
 - [ ] 在独立窗口中点击关闭、打开记录文件夹和打开记录文件，确认主程序仍保持运行。
