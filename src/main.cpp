@@ -2958,6 +2958,17 @@ static void UpdateDesktopVisibilityDecision(
         g_Config.desktopOnlyMode &&
         g_Config.videoFullscreenDetectionEnabled);
 
+    static bool s_videoModeLogged = false;
+    static bool s_lastVideoMode = false;
+    if (!s_videoModeLogged ||
+        s_lastVideoMode != g_Config.videoFullscreenDetectionEnabled) {
+        s_videoModeLogged = true;
+        s_lastVideoMode = g_Config.videoFullscreenDetectionEnabled;
+        LogLine("Video fullscreen detector config: enabled=%d desktopOnly=%d",
+                g_Config.videoFullscreenDetectionEnabled ? 1 : 0,
+                g_Config.desktopOnlyMode ? 1 : 0);
+    }
+
     const ULONGLONG now = GetTickCount64();
     if (foreground.pid != s_previousPid) {
         s_previousPid = foreground.pid;
@@ -8856,10 +8867,11 @@ static void DrawSettingsDesktop(bool& changed)
         changed |= ImGui::Checkbox("视频全屏时隐藏监测",
                                    &g_Config.videoFullscreenDetectionEnabled);
         SettingsUi::MutedWrapped(
-            "开启后，仅在浏览器或播放器全屏播放视频时隐藏 Overlay；"
-            "普通应用全屏仍保持显示。此选项依赖 Windows 音频会话、窗口标题"
-            "和进程识别，无法确认媒体状态时默认保持显示；关闭后沿用原来的"
-            "普通全屏隐藏规则。需要同时启用“仅桌面显示”才会生效。");
+            "开启后，仅在浏览器、播放器或 B 站客户端正在播放并进入视频全屏时"
+            "隐藏 Overlay；只打开客户端、窗口播放视频或暂停时仍保持显示。"
+            "此选项依赖 Windows 音频会话、窗口范围和进程识别，无法确认播放状态"
+            "时默认保持显示；关闭后沿用原来的普通全屏隐藏规则。需要同时启用"
+            "“仅桌面显示”才会生效。");
         ImGui::Spacing();
         if (!g_Config.desktopOnlyMode) {
             SettingsUi::Status("当前状态：", "未启用", false);
@@ -9895,8 +9907,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                             &g_Config.videoFullscreenDetectionEnabled);
             if (ImGui::IsItemHovered())
                 TooltipWrapped(
-                    "仅桌面显示开启时生效：浏览器或播放器视频全屏时隐藏，"
-                    "普通应用全屏保持显示；识别不确定时默认保持显示。");
+                    "仅桌面显示开启时生效：必须同时识别到媒体进程正在播放和全屏"
+                    "窗口，才会隐藏；只打开 B 站客户端、窗口播放或暂停不会隐藏。");
             SettingsUi::Muted("开机自启动使用用户登录计划任务，并以最高权限运行。");
             SettingsUi::EndCard();
 
@@ -10108,12 +10120,16 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 UpdateDesktopVisibilityDecision(foreground);
                 if (wasAutoHidden != g_FullscreenAutoHidden ||
                     previousState != g_DesktopVisibilityState) {
-                    LogLine("Desktop-only decision: pid=%lu exe=%s state=%d hidden=%s videoMode=%d videoFullscreen=%d reason=%s fps=%.1f autoPid=%lu autoFps=%.1f recentGame=%lu target=%lu gameDisplay=%d",
+                    const bool foregroundVideoPlaying =
+                        g_Config.videoFullscreenDetectionEnabled &&
+                        g_videoFullscreenDetector.HasActivePlayback(foreground.pid);
+                    LogLine("Desktop-only decision: pid=%lu exe=%s state=%d hidden=%s videoMode=%d videoPlaying=%d videoFullscreen=%d reason=%s fps=%.1f autoPid=%lu autoFps=%.1f recentGame=%lu target=%lu gameDisplay=%d",
                             (unsigned long)g_DesktopForegroundPid,
                             g_DesktopForegroundExe[0] ? g_DesktopForegroundExe : "N/A",
                             (int)g_DesktopVisibilityState,
                             g_FullscreenAutoHidden ? "yes" : "no",
                             g_Config.videoFullscreenDetectionEnabled ? 1 : 0,
+                            foregroundVideoPlaying ? 1 : 0,
                             foreground.videoFullscreen ? 1 : 0,
                             g_DesktopVisibilityReason,
                             g_gameFps.load(std::memory_order_relaxed),

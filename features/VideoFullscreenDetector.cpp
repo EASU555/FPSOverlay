@@ -2,12 +2,14 @@
 
 #include <audiopolicy.h>
 #include <mmdeviceapi.h>
-#include <psapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstring>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace {
@@ -57,9 +59,16 @@ bool IsKnownVideoPlayer(const std::string& exe)
            exe == "video.ui.exe";
 }
 
+bool IsBilibiliProcess(const std::string& exe)
+{
+    return exe == "bilibili.exe" || exe == "bili.exe" ||
+           Contains(exe, "bilibili") || Contains(exe, "哔哩");
+}
+
 bool IsMediaProcess(const std::string& exe)
 {
-    return IsKnownBrowser(exe) || IsKnownVideoPlayer(exe);
+    return IsKnownBrowser(exe) || IsKnownVideoPlayer(exe) ||
+           IsBilibiliProcess(exe);
 }
 
 bool HasVideoMarker(const char* title, const char* className)
@@ -70,7 +79,7 @@ bool HasVideoMarker(const char* title, const char* className)
     static const char* const markers[] = {
         "youtube", "youtu.be", "bilibili", "netflix", "twitch",
         "iqiyi", "youku", "video", "movie", "vlc", "potplayer",
-        "mpv", "wmplayer", "media player", "full screen"
+        "mpv", "wmplayer", "media player", "full screen", "哔哩"
     };
     for (const char* marker : markers) {
         if (Contains(combined, marker))
@@ -79,23 +88,52 @@ bool HasVideoMarker(const char* title, const char* className)
     return false;
 }
 
-bool GetProcessName(DWORD pid, std::string& output)
+using ProcessParentMap = std::unordered_map<DWORD, DWORD>;
+
+bool BuildProcessParentMap(ProcessParentMap& parents)
 {
-    output.clear();
-    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process)
+    parents.clear();
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
         return false;
 
-    char path[MAX_PATH * 4] = {};
-    DWORD length = static_cast<DWORD>(sizeof(path));
-    const BOOL ok = QueryFullProcessImageNameA(process, 0, path, &length);
-    CloseHandle(process);
-    if (!ok || length == 0)
-        return false;
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    bool ok = Process32FirstW(snapshot, &entry) != FALSE;
+    while (ok) {
+        parents[entry.th32ProcessID] = entry.th32ParentProcessID;
+        ok = Process32NextW(snapshot, &entry) != FALSE;
+    }
+    CloseHandle(snapshot);
+    return true;
+}
 
-    const std::string processName = BaseName(std::string(path, length));
-    output = LowerAscii(processName.c_str());
-    return !output.empty();
+bool IsAncestorOrSelf(DWORD child, DWORD ancestor,
+                      const ProcessParentMap& parents)
+{
+    if (child == 0 || ancestor == 0)
+        return false;
+    std::unordered_set<DWORD> visited;
+    DWORD current = child;
+    for (size_t depth = 0; depth < 64 && current != 0; ++depth) {
+        if (current == ancestor)
+            return true;
+        if (!visited.insert(current).second)
+            break;
+        const auto it = parents.find(current);
+        if (it == parents.end() || it->second == current)
+            break;
+        current = it->second;
+    }
+    return false;
+}
+
+bool IsProcessTreeRelated(DWORD first, DWORD second,
+                          const ProcessParentMap& parents)
+{
+    return first == second ||
+           IsAncestorOrSelf(first, second, parents) ||
+           IsAncestorOrSelf(second, first, parents);
 }
 
 } // namespace
@@ -114,7 +152,7 @@ void VideoFullscreenDetector::SetEnabled(bool enabled)
         enabled_ = true;
         stopRequested_ = false;
         audioSnapshotValid_ = false;
-        activeAudioProcessNames_.clear();
+        activeAudioProcessIds_.clear();
         try {
             worker_ = std::thread(&VideoFullscreenDetector::WorkerMain, this);
         } catch (...) {
@@ -135,7 +173,7 @@ void VideoFullscreenDetector::SetEnabled(bool enabled)
     std::lock_guard<std::mutex> lock(mutex_);
     stopRequested_ = false;
     audioSnapshotValid_ = false;
-    activeAudioProcessNames_.clear();
+    activeAudioProcessIds_.clear();
 }
 
 bool VideoFullscreenDetector::IsVideoFullscreen(
@@ -150,23 +188,31 @@ bool VideoFullscreenDetector::IsVideoFullscreen(
         return false;
 
     const bool titleSuggestsVideo = HasVideoMarker(title, className);
-    bool matchingAudio = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (const std::string& activeExe : activeAudioProcessNames_) {
-            if (activeExe == exe) {
-                matchingAudio = true;
-                break;
-            }
-        }
-    }
+    const bool matchingAudio = HasMatchingAudioSession(pid);
 
-    // A standalone player is a strong enough identity. Browsers require an
-    // active matching audio session or a recognizable video page title so a
-    // normal browser fullscreen remains visible whenever detection is unsure.
+    // Process identity alone means only that the client is open. Require an
+    // active audio session from the foreground process or one of its children
+    // before considering a fullscreen window to be video playback.
+    if (!matchingAudio)
+        return false;
+
+    // Bilibili's client may use a localized executable name and a child
+    // renderer for audio. Its identity plus active playback is sufficient;
+    // the fullscreen argument still keeps ordinary windowed playback visible.
+    if (IsBilibiliProcess(exe))
+        return true;
+
+    // Standalone players are similarly identified by their process, while
+    // browsers additionally require a video-like title to avoid hiding a
+    // fullscreen browser playing only music or showing a normal page.
     if (IsKnownVideoPlayer(exe))
-        return matchingAudio || titleSuggestsVideo;
-    return titleSuggestsVideo && (matchingAudio || HasAudioSessionSnapshot());
+        return true;
+    return titleSuggestsVideo;
+}
+
+bool VideoFullscreenDetector::HasActivePlayback(DWORD pid) const
+{
+    return pid != 0 && HasMatchingAudioSession(pid);
 }
 
 bool VideoFullscreenDetector::HasAudioSessionSnapshot() const
@@ -183,20 +229,20 @@ void VideoFullscreenDetector::WorkerMain()
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            if (wakeCv_.wait_for(lock, std::chrono::seconds(1), [this]() {
+            if (wakeCv_.wait_for(lock, std::chrono::milliseconds(500), [this]() {
                     return stopRequested_;
                 })) {
                 break;
             }
         }
 
-        std::vector<std::string> activeNames;
-        const bool scanOk = comReady && CollectActiveAudioProcesses(activeNames);
+        std::vector<DWORD> activePids;
+        const bool scanOk = comReady && CollectActiveAudioProcesses(activePids);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopRequested_)
                 break;
-            activeAudioProcessNames_ = std::move(activeNames);
+            activeAudioProcessIds_ = std::move(activePids);
             audioSnapshotValid_ = scanOk;
         }
     }
@@ -206,7 +252,7 @@ void VideoFullscreenDetector::WorkerMain()
 }
 
 bool VideoFullscreenDetector::CollectActiveAudioProcesses(
-    std::vector<std::string>& output)
+    std::vector<DWORD>& output)
 {
     output.clear();
 
@@ -252,11 +298,8 @@ bool VideoFullscreenDetector::CollectActiveAudioProcesses(
                     __uuidof(IAudioSessionControl2),
                     reinterpret_cast<void**>(&control2))) &&
                 SUCCEEDED(control2->GetProcessId(&pid)) && pid != 0) {
-                std::string exe;
-                if (GetProcessName(pid, exe) && IsMediaProcess(exe) &&
-                    std::find(output.begin(), output.end(), exe) == output.end()) {
-                    output.push_back(std::move(exe));
-                }
+                if (std::find(output.begin(), output.end(), pid) == output.end())
+                    output.push_back(pid);
             }
             ReleaseCom(control2);
             ReleaseCom(control);
@@ -269,4 +312,25 @@ bool VideoFullscreenDetector::CollectActiveAudioProcesses(
     ReleaseCom(device);
     ReleaseCom(deviceEnumerator);
     return ok;
+}
+
+bool VideoFullscreenDetector::HasMatchingAudioSession(DWORD pid) const
+{
+    std::vector<DWORD> activePids;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        activePids = activeAudioProcessIds_;
+    }
+    if (activePids.empty())
+        return false;
+
+    ProcessParentMap parents;
+    const bool haveParents = BuildProcessParentMap(parents);
+    for (DWORD activePid : activePids) {
+        if (activePid == pid)
+            return true;
+        if (haveParents && IsProcessTreeRelated(pid, activePid, parents))
+            return true;
+    }
+    return false;
 }
