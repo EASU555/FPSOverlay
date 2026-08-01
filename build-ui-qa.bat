@@ -37,6 +37,7 @@ cl /nologo /c /std:c++20 /utf-8 /O2 /GL /Gy /Oi /sdl /EHsc /MD /W4 /permissive- 
     "features\FeatureRegistry.cpp" ^
     "features\GameSessionReportFeature.cpp" ^
     "features\LaptopPowerFeature.cpp" ^
+    "features\VideoFullscreenDetector.cpp" ^
     "libs\imgui\imgui.cpp" ^
     "libs\imgui\imgui_draw.cpp" ^
     "libs\imgui\imgui_tables.cpp" ^
@@ -51,6 +52,7 @@ link /nologo /OUT:"build\qa\%QA_OUTPUT%" /SUBSYSTEM:WINDOWS ^
     "build\obj\QA\FeatureRegistry.obj" ^
     "build\obj\QA\GameSessionReportFeature.obj" ^
     "build\obj\QA\LaptopPowerFeature.obj" ^
+    "build\obj\QA\VideoFullscreenDetector.obj" ^
     "build\obj\QA\imgui.obj" ^
     "build\obj\QA\imgui_draw.obj" ^
     "build\obj\QA\imgui_tables.obj" ^

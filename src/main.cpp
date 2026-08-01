@@ -73,6 +73,7 @@
 #include "imgui_impl_dx11.h"
 #include "../features/FeatureRegistry.h"
 #include "../features/SettingsUi.h"
+#include "../features/VideoFullscreenDetector.h"
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Constants & safety defines
@@ -224,6 +225,7 @@ struct OverlayConfig {
     int  refreshMs = 1000;         // Metrics refresh interval
     bool monitorSnap = true;       // Snap dragged overlay near work-area edges
     bool desktopOnlyMode = false;  // Hide temporarily while a foreground app fills its monitor
+    bool videoFullscreenDetectionEnabled = false; // Hide video fullscreen, keep ordinary fullscreen visible
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -394,6 +396,7 @@ static bool g_ConfigDirty = false;
 static ULONGLONG g_ConfigDirtyTick = 0;
 static FeatureRegistry g_FeatureRegistry;
 static FeatureContext  g_FeatureContext;
+static VideoFullscreenDetector g_videoFullscreenDetector;
 static std::atomic<bool> g_trayShowSystemPower{true};
 static std::atomic<bool> g_trayShowKnownPower{true};
 static std::atomic<bool> g_trayShowBatteryPower{true};
@@ -911,6 +914,8 @@ static void LoadConfig(OverlayConfig& cfg)
     cfg.refreshMs        = ReadIniInt("Layout", "refreshMs", 1000);
     cfg.monitorSnap      = ReadIniInt("Layout", "monitorSnap", 1) != 0;
     cfg.desktopOnlyMode  = ReadIniInt("Layout", "desktopOnlyMode", 0) != 0;
+    cfg.videoFullscreenDetectionEnabled =
+        ReadIniInt("Layout", "videoFullscreenDetection", 0) != 0;
     
     // Hotkeys
     cfg.toggleKey     = ReadIniInt("Hotkeys", "toggleKey", VK_INSERT);
@@ -1111,6 +1116,8 @@ static bool SaveConfig(const OverlayConfig& cfg)
     WriteIniInt("Layout", "refreshMs", cfg.refreshMs);
     WriteIniInt("Layout", "monitorSnap", cfg.monitorSnap ? 1 : 0);
     WriteIniInt("Layout", "desktopOnlyMode", cfg.desktopOnlyMode ? 1 : 0);
+    WriteIniInt("Layout", "videoFullscreenDetection",
+                cfg.videoFullscreenDetectionEnabled ? 1 : 0);
     
     // Hotkeys
     WriteIniInt("Hotkeys", "toggleKey", cfg.toggleKey);
@@ -1221,7 +1228,8 @@ enum DesktopVisibilityState {
     DESKTOP_VISIBILITY_DESKTOP,
     DESKTOP_VISIBILITY_EVALUATING,
     DESKTOP_VISIBILITY_GAME,
-    DESKTOP_VISIBILITY_APP_HIDDEN
+    DESKTOP_VISIBILITY_APP_HIDDEN,
+    DESKTOP_VISIBILITY_VIDEO_HIDDEN
 };
 static DesktopVisibilityState g_DesktopVisibilityState = DESKTOP_VISIBILITY_DISABLED;
 static bool          g_ForegroundGameConfirmed = false;
@@ -2894,12 +2902,15 @@ struct ForegroundSnapshot {
     DWORD pid = 0;
     char exeName[320] = {};
     char imagePath[1024] = {};
+    char windowTitle[512] = {};
+    char windowClass[256] = {};
     bool hasIdentity = false;
     bool likelyGameWindow = false;
     bool knownDesktop = false;
     bool strongGame = false;
     bool fullscreen = false;
     bool borderlessFullscreen = false;
+    bool videoFullscreen = false;
 };
 
 static ForegroundSnapshot CaptureForegroundSnapshot()
@@ -2924,8 +2935,15 @@ static ForegroundSnapshot CaptureForegroundSnapshot()
         IsKnownDesktopProcess(snapshot.exeName);
     snapshot.strongGame = snapshot.hasIdentity &&
         HasStrongGameIdentity(snapshot.exeName, snapshot.imagePath);
+    GetWindowTextA(snapshot.window, snapshot.windowTitle,
+                   static_cast<int>(sizeof(snapshot.windowTitle)));
+    GetClassNameA(snapshot.window, snapshot.windowClass,
+                  static_cast<int>(sizeof(snapshot.windowClass)));
     snapshot.fullscreen = IsWindowMaximizedOrFullscreen(snapshot.window);
     snapshot.borderlessFullscreen = IsBorderlessFullscreenWindow(snapshot.window);
+    snapshot.videoFullscreen = g_videoFullscreenDetector.IsVideoFullscreen(
+        snapshot.window, snapshot.pid, snapshot.exeName, snapshot.windowTitle,
+        snapshot.windowClass, snapshot.fullscreen);
     return snapshot;
 }
 
@@ -2935,6 +2953,10 @@ static void UpdateDesktopVisibilityDecision(
     static DWORD s_previousPid = 0;
     static ULONGLONG s_foregroundSince = 0;
     static ULONGLONG s_renderEvidenceSince = 0;
+
+    g_videoFullscreenDetector.SetEnabled(
+        g_Config.desktopOnlyMode &&
+        g_Config.videoFullscreenDetectionEnabled);
 
     const ULONGLONG now = GetTickCount64();
     if (foreground.pid != s_previousPid) {
@@ -3005,6 +3027,23 @@ static void UpdateDesktopVisibilityDecision(
                  "%s", strongGame ? "strong game identity"
                      : (activeGameTarget ? g_GameOverlayDisplayReason
                                          : "sustained foreground rendering"));
+        return;
+    }
+
+    if (g_Config.videoFullscreenDetectionEnabled) {
+        if (foreground.videoFullscreen) {
+            g_FullscreenAutoHidden = true;
+            g_DesktopVisibilityState = DESKTOP_VISIBILITY_VIDEO_HIDDEN;
+            snprintf(g_DesktopVisibilityReason, sizeof(g_DesktopVisibilityReason),
+                     "%s", "video fullscreen detected");
+        } else {
+            // In distinction mode, an ordinary application filling the monitor
+            // is deliberately kept visible. Unknown media states fail open.
+            g_FullscreenAutoHidden = false;
+            g_DesktopVisibilityState = DESKTOP_VISIBILITY_DESKTOP;
+            snprintf(g_DesktopVisibilityReason, sizeof(g_DesktopVisibilityReason),
+                     "%s", "ordinary fullscreen application kept visible");
+        }
         return;
     }
 
@@ -6356,6 +6395,14 @@ static bool ExportDiagnosticsPackage(std::wstring& outDirectory)
     out << "Admin: " << (g_isAdmin ? "yes" : "no") << "\n";
     out << "Overlay visible: " << (g_OvlVisible ? "yes" : "no") << "\n";
     out << "Desktop-only mode: " << (g_Config.desktopOnlyMode ? "yes" : "no") << "\n";
+    out << "Video fullscreen distinction: "
+        << (g_Config.videoFullscreenDetectionEnabled ? "yes" : "no") << "\n";
+    out << "Video fullscreen active: "
+        << (g_DesktopVisibilityState == DESKTOP_VISIBILITY_VIDEO_HIDDEN ? "yes" : "no")
+        << "\n";
+    out << "Audio session snapshot: "
+        << (g_videoFullscreenDetector.HasAudioSessionSnapshot() ? "yes" : "no")
+        << "\n";
     out << "Fullscreen auto-hidden: " << (g_FullscreenAutoHidden ? "yes" : "no") << "\n";
     out << "Foreground game confirmed: " << (g_ForegroundGameConfirmed ? "yes" : "no") << "\n";
     out << "Game overlay display: "
@@ -8806,6 +8853,13 @@ static void DrawSettingsDesktop(bool& changed)
         SettingsUi::MutedWrapped(
             "开启后，明确的普通应用最大化或全屏时临时隐藏 Overlay；"
             "检测到游戏时优先保持显示，返回桌面后按原来的手动显示状态恢复。");
+        changed |= ImGui::Checkbox("视频全屏时隐藏监测",
+                                   &g_Config.videoFullscreenDetectionEnabled);
+        SettingsUi::MutedWrapped(
+            "开启后，仅在浏览器或播放器全屏播放视频时隐藏 Overlay；"
+            "普通应用全屏仍保持显示。此选项依赖 Windows 音频会话、窗口标题"
+            "和进程识别，无法确认媒体状态时默认保持显示；关闭后沿用原来的"
+            "普通全屏隐藏规则。需要同时启用“仅桌面显示”才会生效。");
         ImGui::Spacing();
         if (!g_Config.desktopOnlyMode) {
             SettingsUi::Status("当前状态：", "未启用", false);
@@ -8815,6 +8869,8 @@ static void DrawSettingsDesktop(bool& changed)
             SettingsUi::Status("当前状态：", "正在识别前台程序，监测暂时保持显示", true);
         } else if (g_DesktopVisibilityState == DESKTOP_VISIBILITY_APP_HIDDEN) {
             SettingsUi::Status("当前状态：", "普通应用占满屏幕，监测已临时隐藏", false);
+        } else if (g_DesktopVisibilityState == DESKTOP_VISIBILITY_VIDEO_HIDDEN) {
+            SettingsUi::Status("当前状态：", "视频全屏播放，监测已临时隐藏", false);
         } else {
             SettingsUi::Status("当前状态：", "桌面监测显示中", true);
         }
@@ -9190,6 +9246,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
 
     // ── Load saved configuration ──
     LoadConfig(g_Config);
+    g_videoFullscreenDetector.SetEnabled(
+        g_Config.desktopOnlyMode &&
+        g_Config.videoFullscreenDetectionEnabled);
     g_trayDesktopOnlyMode.store(g_Config.desktopOnlyMode,
                                 std::memory_order_relaxed);
     LogLine("App start: version=%s schema=%d autoStart=%d startWithWindows=%d layout=%d scale=%d",
@@ -9832,6 +9891,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             ImGui::Checkbox("  仅桌面显示", &g_Config.desktopOnlyMode);
             if (ImGui::IsItemHovered())
                 TooltipWrapped("前台应用铺满屏幕时自动隐藏监测，退出全屏后自动恢复。");
+            ImGui::Checkbox("  视频全屏时隐藏监测",
+                            &g_Config.videoFullscreenDetectionEnabled);
+            if (ImGui::IsItemHovered())
+                TooltipWrapped(
+                    "仅桌面显示开启时生效：浏览器或播放器视频全屏时隐藏，"
+                    "普通应用全屏保持显示；识别不确定时默认保持显示。");
             SettingsUi::Muted("开机自启动使用用户登录计划任务，并以最高权限运行。");
             SettingsUi::EndCard();
 
@@ -10043,11 +10108,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 UpdateDesktopVisibilityDecision(foreground);
                 if (wasAutoHidden != g_FullscreenAutoHidden ||
                     previousState != g_DesktopVisibilityState) {
-                    LogLine("Desktop-only decision: pid=%lu exe=%s state=%d hidden=%s reason=%s fps=%.1f autoPid=%lu autoFps=%.1f recentGame=%lu target=%lu gameDisplay=%d",
+                    LogLine("Desktop-only decision: pid=%lu exe=%s state=%d hidden=%s videoMode=%d videoFullscreen=%d reason=%s fps=%.1f autoPid=%lu autoFps=%.1f recentGame=%lu target=%lu gameDisplay=%d",
                             (unsigned long)g_DesktopForegroundPid,
                             g_DesktopForegroundExe[0] ? g_DesktopForegroundExe : "N/A",
                             (int)g_DesktopVisibilityState,
                             g_FullscreenAutoHidden ? "yes" : "no",
+                            g_Config.videoFullscreenDetectionEnabled ? 1 : 0,
+                            foreground.videoFullscreen ? 1 : 0,
                             g_DesktopVisibilityReason,
                             g_gameFps.load(std::memory_order_relaxed),
                             (unsigned long)autoPid,
@@ -11544,6 +11611,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
         Sleep(100);
         SaveConfig(g_Config);
     }
+    g_videoFullscreenDetector.SetEnabled(false);
     g_FeatureRegistry.Shutdown();
     g_lhwmReadsPaused.store(true, std::memory_order_release);
     if (g_lhwmInitThread.joinable())
