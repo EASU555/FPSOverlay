@@ -36,7 +36,8 @@
   - `overlay_v1.10.51_20260801-1625.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
-- v1.10.51 发布程序和 ZIP 的 SHA256 在构建完成后补充。
+- v1.10.51 发布程序 SHA256：`9C3E154E96BAC10309FDF3467BF536CA6112E073D2B8E2450EB15773521E6497`
+- v1.10.51 Windows ZIP SHA256：`CA7D6A58990146F9121FD65220E1C980980399592F8D08B66AD555079DFBE20D`
 - 发布目录根部 `overlay.exe` 将同步为 `v1.10.51`。
 - 最近归档：`旧版本归档\2026-08-01_视频全屏三态识别修复前_v1.10.50`
 
