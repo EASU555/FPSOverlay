@@ -9412,10 +9412,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             if (msg.message == WM_QUIT) g_Running = false;
         }
         if (!g_Running) break;
-        if (g_FeatureRegistry.ConsumeGameSessionReportOpenRequest()) {
-            g_settingsPage = SETTINGS_GAME_REPORT;
-            QueueShowSettings();
-        }
+        // Session reports are rendered by their own native window. Keep the
+        // current overlay/settings window untouched when a game ends.
+        (void)g_FeatureRegistry.ConsumeGameSessionReportOpenRequest();
         if (g_Mode == MODE_OVERLAY &&
             (g_OverlayHostRecoveryPending || !g_hwnd || !IsWindow(g_hwnd))) {
             if (!RecoverOverlayHostWindow()) {

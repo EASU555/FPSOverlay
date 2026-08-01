@@ -4,8 +4,8 @@
 
 ## 当前交付状态
 
-- 当前版本：`v1.10.51`
-- 编译时间标识：`20260801-1625`
+- 当前版本：`v1.10.52`
+- 编译时间标识：`20260801-1646`
 - 项目根目录：`C:\Users\ROG\Desktop\FPSOverlay_完整项目`
 - 当前源码：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\源代码`
 - 当前发布程序：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\发布程序`
@@ -36,10 +36,17 @@
   - `overlay_v1.10.51_20260801-1625.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
-- v1.10.51 发布程序 SHA256：`42E4AC1D86AE842123B004127DED01099C57A50C61AE1B563CA08B21CB6A4A0C`
-- v1.10.51 Windows ZIP SHA256：`2384DFE6214844957F80ECB7B8F1CECF4ED78393C2AF64475BC6D78D7D186DCD`
-- 发布目录根部 `overlay.exe` 将同步为 `v1.10.51`。
-- 最近归档：`旧版本归档\2026-08-01_视频全屏三态识别修复前_v1.10.50`
+- v1.10.52 发布程序和 ZIP 的 SHA256 在最终 Release 构建后补录。
+- 发布目录根部 `overlay.exe` 将同步为 `v1.10.52`。
+- 最近归档：`旧版本归档\2026-08-01_游戏报告独立窗口修复前_v1.10.51`
+
+## v1.10.52 游戏结束独立报告窗口
+
+- 游戏结束后的自动报告不再通过 g_settingsPage = SETTINGS_GAME_REPORT 和 QueueShowSettings() 打开主设置中心。
+- GameSessionReportFeature 消费打开请求后创建独立的 WS_EX_APPWINDOW Win32 窗口，主程序继续保持 Overlay 模式，报告窗口关闭不会结束主程序。
+- 独立窗口使用报告快照绘制会话信息、六项核心指标、FPS 趋势、用电量、功耗覆盖率和 CSV 操作按钮；设置页的历史表与完整曲线仍然保留。
+- 窗口仅使用现有 SessionData，不主动查询硬件；CSV 继续沿用后台写入线程。关闭功能会丢弃未完成会话并隐藏报告窗口。
+- v1.10.52 Release 与 FPSOVERLAY_UI_QA 需在最终构建后补录 SHA256 和实机窗口测试结果；正式 Release 不启动。
 
 ## v1.10.50 视频全屏与普通全屏区分
 
