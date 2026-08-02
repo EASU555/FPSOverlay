@@ -4,8 +4,8 @@
 
 ## 当前交付状态
 
-- 当前版本：`v1.10.53`
-- 编译时间标识：`20260802-1952`
+- 当前版本：`v1.10.54`
+- 编译时间标识：`20260802-2029`
 - 项目根目录：`C:\Users\ROG\Desktop\FPSOverlay_完整项目`
 - 当前源码：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\源代码`
 - 当前发布程序：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\发布程序`
@@ -36,17 +36,37 @@
   - `overlay_v1.10.51_20260801-1625.exe`
   - `overlay_v1.10.52_20260801-1646.exe`
   - `overlay_v1.10.53_20260802-1952.exe`
+  - `overlay_v1.10.54_20260802-2029.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
   - `FPSOverlay-v1.10.52-windows-x64.zip`
   - `FPSOverlay-v1.10.52-source.zip`
   - `FPSOverlay-v1.10.53-windows-x64.zip`
   - `FPSOverlay-v1.10.53-source.zip`
+  - `FPSOverlay-v1.10.54-windows-x64.zip`
+  - `FPSOverlay-v1.10.54-source.zip`
+- v1.10.54 发布程序 SHA256：`A6C4B2ABBC93A7C282BB35720E4D3EB5D827E3133886AB038DA3FB13102DDAC7`。
+- v1.10.54 Windows ZIP SHA256：`214057C86E23A0F11052DE377B28BDC76A73BB0CF69C9C51397C48243AB27CA8`。
+- v1.10.54 源码包已同步到发布目录和当前版本目录，最终哈希在交付摘要中记录。
+- 发布目录根部 `overlay.exe` 已同步为 `v1.10.54`。
 - v1.10.53 发布程序 SHA256：`7DF8E98688E8205D121E7F9073AAE74A02424E10CFCDA11C77C4DFB811D6BED2`。
 - v1.10.53 Windows ZIP SHA256：`AF97AD2DDAAB9C1365925737EEB58BB50AE9A488EA278EB3F2413C76C953E15C`。
 - v1.10.53 源码包同步到发布目录和当前版本目录，源码包哈希在交付时单独核对。
 - 发布目录根部 `overlay.exe` 已同步为 `v1.10.53`。
-- 最近归档：`旧版本归档\2026-08-02_1936_v1.10.52_对抗性审查修复前`
+- 最近归档：`旧版本归档\2026-08-02_2011_v1.10.53_游戏总结窗口美化前`
+
+## v1.10.54 游戏结束独立总结窗口美化
+
+- 独立报告窗口改为固定页头、FPS 主摘要、四项关键指标带、FPS 趋势主图和右侧数据质量栏，信息层级更接近专业游戏性能报告。
+- 右侧集中显示用电量、功耗覆盖率、CPU/GPU/内存平均占用、CSV 相对保存路径和本局 CPU/GPU/显示器信息；最小窗口高度下会自动省略硬件区，核心数据和按钮不遮挡。
+- CPU/GPU 温度按峰值使用正常、注意和高温警示色；估算用电量保持琥珀色并继续明确标注“估算”。
+- 独立窗口应用系统深色标题栏、圆角偏好、GDI 双缓冲与 DPI 变化重排；默认 `1120×800`，最小 `1000×700`。
+- 修复历史 CSV 权威统计加载后未恢复有效功耗样本数的问题，已有 CSV 的实际/估算用电量不再错误显示 `N/A`。
+- QA 构建支持环境变量 `FPSOVERLAY_UI_QA_REPORT_PREVIEW=1` 从本地真实 CSV 自动打开独立报告；正式 Release 无此测试入口。
+- 已用 `20260802-190606_Client-Win64-Shipping.exe.csv` 在 175% 缩放下检查默认和最小尺寸，标题、摘要、趋势、侧栏和底部按钮均无遮挡。
+- v1.10.54 Release 与 `FPSOVERLAY_UI_QA` 均以 `/W4 /permissive- /Zi` 无警告编译通过；两者 `FileVersion` 均为 `1.10.54.0`，`ProductVersion` 均为 `v1.10.54 (2026-08-02 20:29)`。
+- QA 连续运行 5 秒保持响应，通过内置自检和独立报告预览，并由主窗口 `WM_CLOSE` 以代码 0 退出。
+- 未修改主设置中心、会话采样、游戏识别、CSV 写入线程及四种 Overlay 绘制逻辑；正式 Release 未由 Codex 启动。
 
 ## v1.10.53 对抗性审查稳定性修复
 

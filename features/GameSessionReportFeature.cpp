@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cwchar>
 #include <deque>
+#include <dwmapi.h>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -1449,6 +1450,8 @@ std::shared_ptr<SessionData> LoadSessionCsv(const std::filesystem::path& path,
         session->totalSampleCount = session->samples.size();
     if (parsedStatisticsRows >= static_cast<size_t>(MetricId::Count)) {
         session->statisticsAuthoritative = true;
+        session->validPowerSampleCount =
+            session->statistics[static_cast<size_t>(MetricId::SystemPower)].validSamples;
     } else {
         CalculateSessionStatistics(*session);
     }
@@ -1693,8 +1696,6 @@ public:
         SetWindowTextW(hwnd_, wideTitle.empty() ? L"FPSOverlay - 游戏报告" : wideTitle.c_str());
 
         const UINT dpi = WindowDpi(hwnd_);
-        const int width = Scale(1060, dpi);
-        const int height = Scale(820, dpi);
         RECT work = {};
         HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO monitorInfo = {};
@@ -1705,6 +1706,10 @@ public:
             work.right = GetSystemMetrics(SM_CXSCREEN);
             work.bottom = GetSystemMetrics(SM_CYSCREEN);
         }
+        const int workWidth = work.right - work.left;
+        const int workHeight = work.bottom - work.top;
+        const int width = (std::min)(Scale(1120, dpi), workWidth);
+        const int height = (std::min)(Scale(800, dpi), workHeight);
         const int x = work.left + ((work.right - work.left - width) / 2);
         const int y = work.top + ((work.bottom - work.top - height) / 2);
         SetWindowPos(hwnd_, HWND_TOP, x, y, width, height,
@@ -1788,10 +1793,21 @@ private:
                              WS_MINIMIZEBOX | WS_THICKFRAME;
         hwnd_ = CreateWindowExW(
             WS_EX_APPWINDOW, ClassName(), L"FPSOverlay - 游戏报告", style,
-            CW_USEDEFAULT, CW_USEDEFAULT, Scale(1060, kDefaultDpi),
-            Scale(820, kDefaultDpi), nullptr, nullptr,
+            CW_USEDEFAULT, CW_USEDEFAULT, Scale(1120, kDefaultDpi),
+            Scale(800, kDefaultDpi), nullptr, nullptr,
             GetModuleHandleW(nullptr), this);
-        return hwnd_ != nullptr;
+        if (!hwnd_)
+            return false;
+
+        const BOOL darkMode = TRUE;
+        constexpr DWORD kImmersiveDarkModeAttribute = 20;
+        DwmSetWindowAttribute(hwnd_, kImmersiveDarkModeAttribute,
+                              &darkMode, sizeof(darkMode));
+        const DWORD roundedCorner = 2;
+        constexpr DWORD kCornerPreferenceAttribute = 33;
+        DwmSetWindowAttribute(hwnd_, kCornerPreferenceAttribute,
+                              &roundedCorner, sizeof(roundedCorner));
+        return true;
     }
 
     static HFONT CreateTextFont(UINT dpi, int pointSize, bool bold)
@@ -1887,42 +1903,137 @@ private:
             : "N/A";
     }
 
+    static COLORREF TemperatureAccent(const MetricStatistics& stats)
+    {
+        if (stats.validSamples == 0)
+            return RGB(91, 108, 132);
+        if (stats.maximum >= 95.0)
+            return RGB(238, 104, 101);
+        if (stats.maximum >= 85.0)
+            return RGB(235, 165, 75);
+        return RGB(68, 207, 159);
+    }
+
     static void DrawButton(HDC dc, const RECT& rect, const std::string& label,
                            UINT dpi, bool hovered, bool enabled, bool primary)
     {
-        COLORREF fill = primary ? RGB(51, 111, 213) : RGB(38, 48, 66);
-        COLORREF border = primary ? RGB(90, 174, 255) : RGB(75, 91, 118);
+        COLORREF fill = primary ? RGB(34, 137, 194) : RGB(31, 40, 55);
+        COLORREF border = primary ? RGB(73, 190, 244) : RGB(63, 78, 101);
         if (!enabled) {
-            fill = RGB(29, 35, 47);
-            border = RGB(53, 61, 76);
+            fill = RGB(25, 31, 42);
+            border = RGB(45, 54, 69);
         } else if (hovered) {
-            fill = primary ? RGB(67, 132, 235) : RGB(52, 64, 86);
+            fill = primary ? RGB(43, 155, 216) : RGB(40, 51, 69);
         }
-        DrawCard(dc, rect, fill, border, dpi, 6);
+        DrawCard(dc, rect, fill, border, dpi, 4);
         DrawTextUtf8(dc, label, rect, dpi, 10,
-                     enabled ? RGB(235, 241, 252) : RGB(115, 124, 140),
-                     true, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                      enabled ? RGB(235, 241, 252) : RGB(115, 124, 140),
+                      true, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    static void DrawStatCard(HDC dc, const RECT& rect, const std::string& label,
-                             const std::string& value, const std::string& detail,
-                             COLORREF accent, UINT dpi)
+    static void DrawCompactStat(HDC dc, const RECT& rect, const std::string& label,
+                                const std::string& value, const std::string& detail,
+                                COLORREF accent, UINT dpi)
     {
-        DrawCard(dc, rect, RGB(25, 33, 47), RGB(62, 78, 104), dpi, 7);
-        RECT accentRect = {rect.left, rect.top, rect.left + Scale(4, dpi), rect.bottom};
+        DrawCard(dc, rect, RGB(24, 32, 45), RGB(52, 67, 88), dpi, 6);
+        RECT accentRect = {rect.left, rect.top, rect.left + Scale(3, dpi), rect.bottom};
         FillColor(dc, accentRect, accent);
-        RECT labelRect = {rect.left + Scale(16, dpi), rect.top + Scale(10, dpi),
-                          rect.right - Scale(10, dpi), rect.top + Scale(32, dpi)};
-        DrawTextUtf8(dc, label, labelRect, dpi, 10, RGB(160, 176, 202), false,
+        RECT labelRect = {rect.left + Scale(13, dpi), rect.top + Scale(12, dpi),
+                          rect.right - Scale(9, dpi), rect.top + Scale(34, dpi)};
+        DrawTextUtf8(dc, label, labelRect, dpi, 9, RGB(156, 172, 196), false,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        RECT valueRect = {rect.left + Scale(16, dpi), rect.top + Scale(31, dpi),
-                          rect.right - Scale(10, dpi), rect.top + Scale(65, dpi)};
-        DrawTextUtf8(dc, value, valueRect, dpi, 18, RGB(238, 245, 255), true,
+        RECT valueRect = {rect.left + Scale(13, dpi), rect.top + Scale(36, dpi),
+                          rect.right - Scale(9, dpi), rect.top + Scale(76, dpi)};
+        DrawTextUtf8(dc, value, valueRect, dpi, 17, RGB(238, 245, 255), true,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        RECT detailRect = {rect.left + Scale(16, dpi), rect.bottom - Scale(25, dpi),
-                           rect.right - Scale(10, dpi), rect.bottom - Scale(7, dpi)};
-        DrawTextUtf8(dc, detail, detailRect, dpi, 9, RGB(129, 146, 176), false,
+        RECT detailRect = {rect.left + Scale(13, dpi), rect.bottom - Scale(28, dpi),
+                           rect.right - Scale(9, dpi), rect.bottom - Scale(8, dpi)};
+        DrawTextUtf8(dc, detail, detailRect, dpi, 8, RGB(126, 143, 168), false,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    static void DrawMetricRow(HDC dc, const RECT& rect, const std::string& label,
+                              const std::string& value, COLORREF valueColor, UINT dpi)
+    {
+        RECT labelRect = {rect.left, rect.top, rect.left + (rect.right - rect.left) * 3 / 5,
+                          rect.bottom};
+        RECT valueRect = {labelRect.right, rect.top, rect.right, rect.bottom};
+        DrawTextUtf8(dc, label, labelRect, dpi, 9, RGB(145, 160, 183), false,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DrawTextUtf8(dc, value, valueRect, dpi, 9, valueColor, true,
+                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    static void DrawInfoRow(HDC dc, const RECT& rect, const std::string& label,
+                            const std::string& value, UINT dpi)
+    {
+        const int labelWidth = Scale(48, dpi);
+        RECT labelRect = {rect.left, rect.top, rect.left + labelWidth, rect.bottom};
+        RECT valueRect = {labelRect.right, rect.top, rect.right, rect.bottom};
+        DrawTextUtf8(dc, label, labelRect, dpi, 8, RGB(126, 143, 168), false,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextUtf8(dc, value.empty() ? "N/A" : value, valueRect, dpi, 8,
+                     RGB(188, 202, 222), false,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    static void DrawProgressBar(HDC dc, const RECT& rect, double percent,
+                                COLORREF accent, UINT dpi)
+    {
+        DrawCard(dc, rect, RGB(34, 43, 57), RGB(34, 43, 57), dpi, 3);
+        RECT fill = rect;
+        fill.right = fill.left + static_cast<int>((fill.right - fill.left) *
+            std::clamp(percent, 0.0, 100.0) / 100.0);
+        if (fill.right > fill.left)
+            DrawCard(dc, fill, accent, accent, dpi, 3);
+    }
+
+    void DrawFpsSummary(HDC dc, const RECT& rect, UINT dpi) const
+    {
+        if (!session_)
+            return;
+        const MetricStatistics& fps = Stats(*session_, MetricId::Fps);
+        DrawCard(dc, rect, RGB(20, 31, 44), RGB(54, 83, 106), dpi, 7);
+        RECT accent = {rect.left, rect.top, rect.left + Scale(4, dpi), rect.bottom};
+        FillColor(dc, accent, RGB(61, 190, 238));
+
+        RECT label = {rect.left + Scale(18, dpi), rect.top + Scale(12, dpi),
+                      rect.right - Scale(16, dpi), rect.top + Scale(34, dpi)};
+        DrawTextUtf8(dc, "本局平均帧率", label, dpi, 9, RGB(154, 175, 201), true,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        const std::string average = fps.validSamples > 0
+            ? NumberOrNa(true, fps.average, 1) : "N/A";
+        RECT value = {rect.left + Scale(18, dpi), rect.top + Scale(31, dpi),
+                      rect.right - Scale(76, dpi), rect.top + Scale(82, dpi)};
+        DrawTextUtf8(dc, average, value, dpi, 31, RGB(241, 248, 255), true,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (fps.validSamples > 0) {
+            RECT unit = {rect.right - Scale(78, dpi), rect.top + Scale(45, dpi),
+                         rect.right - Scale(17, dpi), rect.top + Scale(76, dpi)};
+            DrawTextUtf8(dc, "FPS", unit, dpi, 10, RGB(75, 199, 244), true,
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+
+        const int detailTop = rect.bottom - Scale(39, dpi);
+        const int detailWidth = (rect.right - rect.left - Scale(36, dpi)) / 3;
+        const std::array<std::pair<std::string, std::string>, 3> details = {{
+            {"1% Low", LowFpsText(*session_)},
+            {"最低", fps.validSamples > 0
+                ? WithUnit(NumberOrNa(true, fps.minimum, 1), " FPS") : "N/A"},
+            {"最高", StatText(fps, true, " FPS")},
+        }};
+        for (size_t index = 0; index < details.size(); ++index) {
+            const int left = rect.left + Scale(18, dpi) + static_cast<int>(index) * detailWidth;
+            RECT detailLabel = {left, detailTop, left + detailWidth, detailTop + Scale(15, dpi)};
+            RECT detailValue = {left, detailTop + Scale(14, dpi), left + detailWidth,
+                                rect.bottom - Scale(7, dpi)};
+            DrawTextUtf8(dc, details[index].first, detailLabel, dpi, 7,
+                         RGB(117, 138, 164), false,
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            DrawTextUtf8(dc, details[index].second, detailValue, dpi, 8,
+                         RGB(211, 224, 240), true,
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
     }
 
     static void DrawDashedLine(HDC dc, int left, int right, int y,
@@ -1938,7 +2049,7 @@ private:
     {
         if (!session_)
             return;
-        DrawCard(dc, rect, RGB(20, 27, 39), RGB(62, 78, 104), dpi, 7);
+        DrawCard(dc, rect, RGB(20, 27, 39), RGB(52, 67, 88), dpi, 7);
         RECT title = {rect.left + Scale(16, dpi), rect.top + Scale(10, dpi),
                       rect.right - Scale(14, dpi), rect.top + Scale(34, dpi)};
         DrawTextUtf8(dc, "FPS 会话趋势", title, dpi, 11, RGB(225, 234, 249), true,
@@ -1954,7 +2065,7 @@ private:
 
         const int left = rect.left + Scale(48, dpi);
         const int right = rect.right - Scale(16, dpi);
-        const int top = rect.top + Scale(48, dpi);
+        const int top = rect.top + Scale(52, dpi);
         const int bottom = rect.bottom - Scale(28, dpi);
         const int width = (std::max)(1, right - left);
         const int height = (std::max)(1, bottom - top);
@@ -1975,7 +2086,7 @@ private:
         };
         for (int line = 0; line <= 4; ++line) {
             const int y = top + (height * line / 4);
-            DrawLine(dc, left, y, right, y, RGB(53, 66, 87), dpi, 1);
+            DrawLine(dc, left, y, right, y, RGB(45, 57, 74), dpi, 1);
             const double value = yMax - (yMax - yMin) * line / 4.0;
             char label[32] = {};
             snprintf(label, sizeof(label), "%.0f", value);
@@ -1984,9 +2095,9 @@ private:
             DrawTextUtf8(dc, label, labelRect, dpi, 8, RGB(132, 149, 178), false,
                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
-        DrawDashedLine(dc, left, right, mapY(stats.average), RGB(77, 190, 255), dpi);
-        DrawDashedLine(dc, left, right, mapY(stats.minimum), RGB(239, 170, 86), dpi);
-        DrawDashedLine(dc, left, right, mapY(stats.maximum), RGB(107, 218, 164), dpi);
+        DrawDashedLine(dc, left, right, mapY(stats.average), RGB(66, 183, 232), dpi);
+        DrawDashedLine(dc, left, right, mapY(stats.minimum), RGB(231, 161, 75), dpi);
+        DrawDashedLine(dc, left, right, mapY(stats.maximum), RGB(83, 203, 159), dpi);
 
         const size_t maxPoints = static_cast<size_t>((std::max)(120, width * 2));
         const size_t stride = (std::max)(static_cast<size_t>(1),
@@ -2004,7 +2115,7 @@ private:
             const int x = mapX(sample.elapsedSeconds);
             const int y = mapY(sample.fps);
             if (havePrevious && sample.elapsedSeconds - previousElapsed <= 3.0 * stride)
-                DrawLine(dc, previousX, previousY, x, y, RGB(101, 165, 255), dpi, 2);
+                DrawLine(dc, previousX, previousY, x, y, RGB(69, 187, 238), dpi, 2);
             previousX = x;
             previousY = y;
             previousElapsed = sample.elapsedSeconds;
@@ -2017,7 +2128,7 @@ private:
         RECT endRect = {right - Scale(80, dpi), bottom + Scale(5, dpi), right, bottom + Scale(22, dpi)};
         DrawTextUtf8(dc, endText, endRect, dpi, 8, RGB(132, 149, 178), false,
                      DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        RECT legend = {rect.left + Scale(150, dpi), rect.top + Scale(10, dpi),
+        RECT legend = {rect.left + Scale(142, dpi), rect.top + Scale(10, dpi),
                        rect.right - Scale(16, dpi), rect.top + Scale(34, dpi)};
         char legendText[160] = {};
         snprintf(legendText, sizeof(legendText), "平均 %.1f  ·  最低 %.1f  ·  最高 %.1f",
@@ -2029,140 +2140,172 @@ private:
     void DrawReport(HDC dc, RECT client, UINT dpi)
     {
         constexpr COLORREF background = RGB(14, 19, 28);
-        constexpr COLORREF panel = RGB(24, 32, 46);
-        constexpr COLORREF border = RGB(57, 73, 99);
+        constexpr COLORREF panel = RGB(22, 30, 43);
+        constexpr COLORREF border = RGB(52, 67, 88);
         constexpr COLORREF text = RGB(234, 241, 252);
-        constexpr COLORREF muted = RGB(150, 169, 198);
-        const int margin = Scale(22, dpi);
+        constexpr COLORREF muted = RGB(145, 162, 187);
+        const int margin = Scale(24, dpi);
         const int gap = Scale(12, dpi);
         const int width = client.right - client.left;
         const int height = client.bottom - client.top;
         FillColor(dc, client, background);
+        closeButton_ = {};
+        folderButton_ = {};
+        fileButton_ = {};
 
-        RECT header = {0, 0, width, Scale(76, dpi)};
-        FillColor(dc, header, RGB(21, 28, 42));
+        const int headerHeight = Scale(98, dpi);
+        RECT header = {0, 0, width, headerHeight};
+        FillColor(dc, header, RGB(18, 25, 36));
+        RECT headerAccent = {0, header.bottom - Scale(2, dpi), width, header.bottom};
+        FillColor(dc, headerAccent, RGB(39, 140, 184));
         RECT eyebrow = {margin, Scale(10, dpi), width - margin, Scale(28, dpi)};
-        DrawTextUtf8(dc, "FPS OVERLAY  /  SESSION REPORT", eyebrow, dpi, 9,
-                     RGB(83, 193, 255), true,
+        DrawTextUtf8(dc, "GAME SESSION REPORT", eyebrow, dpi, 8,
+                     RGB(68, 190, 237), true,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        RECT heading = {margin, Scale(28, dpi), width - margin, Scale(65, dpi)};
-        DrawTextUtf8(dc, "游戏结束性能报告", heading, dpi, 20, text, true,
-                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        RECT status = {width - margin - Scale(174, dpi), Scale(25, dpi),
-                       width - margin, Scale(53, dpi)};
-        DrawCard(dc, status, RGB(25, 71, 79), RGB(47, 182, 192), dpi, 14);
-        DrawTextUtf8(dc, "独立窗口 · 已完成", status, dpi, 9, RGB(157, 244, 235), true,
-                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         if (!session_)
             return;
 
-        int y = Scale(92, dpi);
-        const int infoHeight = Scale(94, dpi);
-        RECT info = {margin, y, width - margin, y + infoHeight};
-        DrawCard(dc, info, panel, border, dpi, 8);
-        RECT gameLabel = {info.left + Scale(16, dpi), info.top + Scale(10, dpi),
-                          info.left + Scale(100, dpi), info.top + Scale(31, dpi)};
-        DrawTextUtf8(dc, "本局游戏", gameLabel, dpi, 9, muted, false,
-                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        RECT gameName = {info.left + Scale(16, dpi), info.top + Scale(27, dpi),
-                         info.left + (width - margin * 2) / 2, info.top + Scale(60, dpi)};
+        const int rightColumnWidth = Scale(350, dpi);
+        const int leftHeaderRight = width - margin - rightColumnWidth - gap;
+        RECT gameName = {margin, Scale(28, dpi), leftHeaderRight, Scale(61, dpi)};
         DrawTextUtf8(dc, session_->gameName.empty() ? session_->processName : session_->gameName,
-                     gameName, dpi, 16, text, true,
+                     gameName, dpi, 18, text, true,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        RECT process = {info.left + Scale(16, dpi), info.top + Scale(59, dpi),
-                        info.left + (width - margin * 2) / 2, info.bottom - Scale(10, dpi)};
+        RECT process = {margin, Scale(63, dpi), leftHeaderRight, Scale(88, dpi)};
         DrawTextUtf8(dc, session_->processName + "  ·  PID " + std::to_string(session_->processId),
                      process, dpi, 9, muted, false,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        RECT durationLabel = {info.left + (width - margin * 2) / 2 + Scale(18, dpi),
-                              info.top + Scale(10, dpi), info.right - Scale(18, dpi),
-                              info.top + Scale(31, dpi)};
-        DrawTextUtf8(dc, "游玩时长", durationLabel, dpi, 9, muted, false,
+        const int rightLeft = width - margin - rightColumnWidth;
+        RECT statusDot = {rightLeft, Scale(15, dpi), rightLeft + Scale(8, dpi), Scale(23, dpi)};
+        HBRUSH statusBrush = CreateSolidBrush(RGB(65, 210, 161));
+        if (statusBrush) {
+            const HGDIOBJ oldBrush = SelectObject(dc, statusBrush);
+            const HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, statusDot.left, statusDot.top, statusDot.right, statusDot.bottom);
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBrush);
+            DeleteObject(statusBrush);
+        }
+        RECT statusText = {statusDot.right + Scale(7, dpi), Scale(8, dpi),
+                           width - margin, Scale(31, dpi)};
+        DrawTextUtf8(dc, "报告已完成", statusText, dpi, 8, RGB(116, 221, 185), true,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        RECT duration = {durationLabel.left, info.top + Scale(28, dpi), info.right - Scale(18, dpi),
-                         info.top + Scale(62, dpi)};
-        DrawTextUtf8(dc, FormatDuration(session_->durationSeconds), duration, dpi, 16,
-                     RGB(95, 204, 255), true,
-                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        RECT times = {durationLabel.left, info.top + Scale(61, dpi), info.right - Scale(18, dpi),
-                      info.bottom - Scale(10, dpi)};
+        RECT durationLabel = {rightLeft, Scale(29, dpi), rightLeft + Scale(70, dpi), Scale(55, dpi)};
+        DrawTextUtf8(dc, "游玩时长", durationLabel, dpi, 8, muted, false,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        RECT duration = {durationLabel.right, Scale(25, dpi), width - margin, Scale(59, dpi)};
+        DrawTextUtf8(dc, FormatDuration(session_->durationSeconds), duration, dpi, 15,
+                     RGB(75, 199, 244), true,
+                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        RECT times = {rightLeft, Scale(63, dpi), width - margin, Scale(88, dpi)};
         DrawTextUtf8(dc, FormatLocalTime(session_->startLocal) + "  →  " +
                          FormatLocalTime(session_->endLocal),
                      times, dpi, 9, muted, false,
-                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                     DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-        y = info.bottom + gap;
-        const int cardHeight = Scale(86, dpi);
-        const int cardWidth = (width - margin * 2 - gap * 2) / 3;
+        int y = header.bottom + Scale(16, dpi);
+        const int summaryHeight = Scale(132, dpi);
+        const int fpsWidth = Scale(302, dpi);
+        RECT fpsSummary = {margin, y, margin + fpsWidth, y + summaryHeight};
+        DrawFpsSummary(dc, fpsSummary, dpi);
+
         const MetricStatistics& fps = Stats(*session_, MetricId::Fps);
         const MetricStatistics& cpuTemp = Stats(*session_, MetricId::CpuTemperature);
         const MetricStatistics& gpuTemp = Stats(*session_, MetricId::GpuTemperature);
         const MetricStatistics& gpuPower = Stats(*session_, MetricId::GpuPower);
         const MetricStatistics& systemPower = Stats(*session_, MetricId::SystemPower);
-        const std::array<std::tuple<std::string, std::string, std::string, COLORREF>, 6> cards = {{
-            {"平均 FPS", StatText(fps, false, " FPS"),
-             "有效样本 " + std::to_string(fps.validSamples), RGB(78, 180, 255)},
-            {"1% Low FPS", LowFpsText(*session_),
-             session_->onePercentLowFromFrameTimes
-                 ? "基于 ETW 帧时间" : "基于逐秒样本",
-             RGB(145, 112, 255)},
+        const std::array<std::tuple<std::string, std::string, std::string, COLORREF>, 4> cards = {{
             {"CPU 最高温度", StatText(cpuTemp, true, " °C"),
-             "平均 " + StatText(cpuTemp, false, " °C"), RGB(73, 221, 175)},
+             "平均 " + StatText(cpuTemp, false, " °C"), TemperatureAccent(cpuTemp)},
             {"GPU 最高温度", StatText(gpuTemp, true, " °C"),
-             "平均 " + StatText(gpuTemp, false, " °C"), RGB(73, 221, 175)},
+             "平均 " + StatText(gpuTemp, false, " °C"), TemperatureAccent(gpuTemp)},
             {"GPU 平均功耗", StatText(gpuPower, false, " W"),
-             "最高 " + StatText(gpuPower, true, " W"), RGB(255, 177, 80)},
+             "最高 " + StatText(gpuPower, true, " W"), RGB(236, 169, 77)},
             {"最高整机功耗", StatText(systemPower, true, " W"),
              "覆盖率 " + WithUnit(NumberOrNa(session_->totalSampleCount > 0,
-                                             session_->powerCoveragePercent, 1), "%"),
-             RGB(255, 177, 80)},
+                                              session_->powerCoveragePercent, 1), "%"),
+             RGB(236, 169, 77)},
         }};
+        const int statLeft = fpsSummary.right + gap;
+        const int statWidth = (width - margin - statLeft - gap * 3) / 4;
         for (size_t index = 0; index < cards.size(); ++index) {
-            const int row = static_cast<int>(index / 3);
-            const int column = static_cast<int>(index % 3);
-            RECT card = {margin + column * (cardWidth + gap),
-                         y + row * (cardHeight + gap),
-                         margin + column * (cardWidth + gap) + cardWidth,
-                         y + row * (cardHeight + gap) + cardHeight};
-            DrawStatCard(dc, card, std::get<0>(cards[index]), std::get<1>(cards[index]),
-                         std::get<2>(cards[index]), std::get<3>(cards[index]), dpi);
+            const int left = statLeft + static_cast<int>(index) * (statWidth + gap);
+            RECT card = {left, y, left + statWidth, y + summaryHeight};
+            DrawCompactStat(dc, card, std::get<0>(cards[index]), std::get<1>(cards[index]),
+                            std::get<2>(cards[index]), std::get<3>(cards[index]), dpi);
         }
-        y += cardHeight * 2 + gap * 2 + gap;
+        y += summaryHeight + Scale(14, dpi);
 
-        const int footerHeight = Scale(43, dpi);
-        const int detailHeight = Scale(94, dpi);
-        const int detailTop = height - margin - footerHeight - gap - detailHeight;
-        const int chartBottom = detailTop - gap;
-        const int chartHeight = (std::max)(1, chartBottom - y);
-        RECT chart = {margin, y, width - margin, y + chartHeight};
+        const int footerHeight = Scale(64, dpi);
+        const int footerTop = height - footerHeight;
+        const int bodyBottom = footerTop - Scale(14, dpi);
+        const int asideWidth = Scale(304, dpi);
+        RECT chart = {margin, y, width - margin - asideWidth - gap, bodyBottom};
         DrawFpsChart(dc, chart, dpi);
 
-        RECT detail = {margin, detailTop, width - margin, detailTop + detailHeight};
-        DrawCard(dc, detail, RGB(22, 29, 42), border, dpi, 8);
-        RECT detailTitle = {detail.left + Scale(16, dpi), detail.top + Scale(9, dpi),
-                            detail.right - Scale(16, dpi), detail.top + Scale(29, dpi)};
-        DrawTextUtf8(dc, "用电量与记录文件", detailTitle, dpi, 10, text, true,
+        RECT detail = {chart.right + gap, y, width - margin, bodyBottom};
+        DrawCard(dc, detail, panel, border, dpi, 7);
+        const int innerLeft = detail.left + Scale(16, dpi);
+        const int innerRight = detail.right - Scale(16, dpi);
+        RECT detailTitle = {innerLeft, detail.top + Scale(11, dpi), innerRight,
+                            detail.top + Scale(32, dpi)};
+        DrawTextUtf8(dc, "用电与数据质量", detailTitle, dpi, 10, text, true,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         const std::string energyLabel = session_->energyIncludesEstimate ? "估算用电量" : "实际用电量";
         const std::string energyValue = WithUnit(
             NumberOrNa(session_->validPowerSampleCount > 0, session_->energyWh / 1000.0, 4), " 度");
-        const std::string energyText = energyLabel + "  " + energyValue;
-        RECT energy = {detail.left + Scale(16, dpi), detail.top + Scale(29, dpi),
-                       detail.left + (detail.right - detail.left) / 2, detail.top + Scale(55, dpi)};
-        DrawTextUtf8(dc, energyText, energy, dpi, 11,
+        RECT energyCaption = {innerLeft, detail.top + Scale(34, dpi), innerRight,
+                              detail.top + Scale(52, dpi)};
+        DrawTextUtf8(dc, energyLabel, energyCaption, dpi, 8, muted, false,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        RECT energy = {innerLeft, detail.top + Scale(49, dpi), innerRight,
+                       detail.top + Scale(82, dpi)};
+        DrawTextUtf8(dc, energyValue, energy, dpi, 17,
                      session_->energyIncludesEstimate ? RGB(255, 191, 94) : RGB(103, 225, 181), true,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        RECT coverage = {energy.left, detail.top + Scale(56, dpi),
-                         energy.right, detail.bottom - Scale(9, dpi)};
-        const std::string coverageText = "功耗数据覆盖率 " +
+        RECT coverage = {innerLeft, detail.top + Scale(82, dpi), innerRight,
+                         detail.top + Scale(102, dpi)};
+        std::string coverageText = "功耗数据覆盖率 " +
             WithUnit(NumberOrNa(session_->totalSampleCount > 0, session_->powerCoveragePercent, 1), "%");
+        if (session_->powerCoveragePercent < 80.0)
+            coverageText += " · 偏低，仅供参考";
         DrawTextUtf8(dc, coverageText, coverage, dpi, 9,
                      session_->powerCoveragePercent < 80.0 ? RGB(255, 181, 93) : muted, false,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        RECT path = {detail.left + (detail.right - detail.left) / 2 + Scale(16, dpi),
-                     detail.top + Scale(30, dpi), detail.right - Scale(16, dpi),
-                     detail.bottom - Scale(10, dpi)};
+        RECT coverageBar = {innerLeft, detail.top + Scale(105, dpi), innerRight,
+                            detail.top + Scale(111, dpi)};
+        DrawProgressBar(dc, coverageBar, session_->powerCoveragePercent,
+                        session_->powerCoveragePercent < 80.0 ? RGB(228, 157, 69) : RGB(64, 194, 152), dpi);
+
+        const int dividerOne = detail.top + Scale(126, dpi);
+        DrawLine(dc, innerLeft, dividerOne, innerRight, dividerOne, RGB(48, 61, 80), dpi);
+        RECT resourceTitle = {innerLeft, dividerOne + Scale(7, dpi), innerRight,
+                              dividerOne + Scale(28, dpi)};
+        DrawTextUtf8(dc, "资源概览", resourceTitle, dpi, 9, text, true,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        const MetricStatistics& cpuUsage = Stats(*session_, MetricId::CpuUsage);
+        const MetricStatistics& gpuUsage = Stats(*session_, MetricId::GpuUsage);
+        const MetricStatistics& ramUsage = Stats(*session_, MetricId::RamUsagePercent);
+        const int rowTop = dividerOne + Scale(31, dpi);
+        const int rowHeight = Scale(24, dpi);
+        DrawMetricRow(dc, {innerLeft, rowTop, innerRight, rowTop + rowHeight},
+                      "CPU 平均占用", StatText(cpuUsage, false, "%"), RGB(92, 214, 169), dpi);
+        DrawMetricRow(dc, {innerLeft, rowTop + rowHeight, innerRight, rowTop + rowHeight * 2},
+                      "GPU 平均占用", StatText(gpuUsage, false, "%"), RGB(92, 214, 169), dpi);
+        DrawMetricRow(dc, {innerLeft, rowTop + rowHeight * 2, innerRight, rowTop + rowHeight * 3},
+                      "内存平均占用", StatText(ramUsage, false, "%"), RGB(84, 188, 235), dpi);
+
+        const int dividerTwo = rowTop + rowHeight * 3 + Scale(8, dpi);
+        DrawLine(dc, innerLeft, dividerTwo, innerRight, dividerTwo, RGB(48, 61, 80), dpi);
+        RECT fileTitle = {innerLeft, dividerTwo + Scale(7, dpi), innerRight,
+                          dividerTwo + Scale(27, dpi)};
+        DrawTextUtf8(dc, "记录文件", fileTitle, dpi, 9, text, true,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        const bool showHardware = detail.bottom - detail.top >= Scale(390, dpi);
+        const int hardwareTop = detail.bottom - Scale(112, dpi);
+        RECT path = {innerLeft, dividerTwo + Scale(27, dpi), innerRight,
+                     showHardware ? hardwareTop - Scale(8, dpi) : detail.bottom - Scale(10, dpi)};
         const CsvSaveSnapshot csv = GetCsvSaveSnapshot(*session_);
         std::string csvText;
         switch (csv.state) {
@@ -2170,7 +2313,8 @@ private:
             csvText = "记录文件：正在后台保存...";
             break;
         case CsvSaveState::Saved:
-            csvText = "记录文件：" + WideToUtf8(csv.path.wstring());
+            csvText = "保存路径：GameSessionReports\\" +
+                WideToUtf8(csv.path.filename().wstring());
             break;
         case CsvSaveState::Failed:
             csvText = "记录文件：保存失败";
@@ -2184,26 +2328,65 @@ private:
         }
         DrawTextUtf8(dc, csvText,
                      path, dpi, 9, muted, false,
-                     DT_LEFT | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
+                     DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-        if (session_->powerCoveragePercent < 80.0) {
-            RECT warning = {detail.right - Scale(230, dpi), detail.top + Scale(9, dpi),
-                            detail.right - Scale(16, dpi), detail.top + Scale(29, dpi)};
-            DrawTextUtf8(dc, "功耗覆盖率偏低，仅供参考", warning, dpi, 8,
-                         RGB(255, 181, 93), true,
-                         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (showHardware) {
+            DrawLine(dc, innerLeft, hardwareTop, innerRight, hardwareTop,
+                     RGB(48, 61, 80), dpi);
+            RECT hardwareTitle = {innerLeft, hardwareTop + Scale(7, dpi), innerRight,
+                                  hardwareTop + Scale(27, dpi)};
+            DrawTextUtf8(dc, "本局硬件", hardwareTitle, dpi, 9, text, true,
+                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            const int hardwareRowTop = hardwareTop + Scale(30, dpi);
+            const int hardwareRowHeight = Scale(23, dpi);
+            DrawInfoRow(dc, {innerLeft, hardwareRowTop, innerRight,
+                             hardwareRowTop + hardwareRowHeight},
+                        "CPU", session_->hardware.cpuName, dpi);
+            DrawInfoRow(dc, {innerLeft, hardwareRowTop + hardwareRowHeight, innerRight,
+                             hardwareRowTop + hardwareRowHeight * 2},
+                        "GPU", session_->hardware.gpuName, dpi);
+            DrawInfoRow(dc, {innerLeft, hardwareRowTop + hardwareRowHeight * 2, innerRight,
+                             hardwareRowTop + hardwareRowHeight * 3},
+                        "显示器", session_->hardware.displayMode, dpi);
         }
 
-        const int buttonTop = height - margin - footerHeight;
+        RECT footer = {0, footerTop, width, height};
+        FillColor(dc, footer, RGB(18, 24, 34));
+        DrawLine(dc, 0, footerTop, width, footerTop, RGB(45, 58, 76), dpi);
+        std::string footerStatus;
+        switch (csv.state) {
+        case CsvSaveState::Pending:
+            footerStatus = "正在后台保存 CSV";
+            break;
+        case CsvSaveState::Saved:
+            footerStatus = "CSV 已保存";
+            break;
+        case CsvSaveState::Failed:
+            footerStatus = "CSV 保存失败";
+            break;
+        case CsvSaveState::Disabled:
+        default:
+            footerStatus = "自动保存已关闭";
+            break;
+        }
+        footerStatus += "  ·  " + std::to_string(fps.validSamples) + " 个有效 FPS 样本";
+        RECT footerText = {margin, footer.top + Scale(10, dpi),
+                           width - margin - Scale(430, dpi), footer.bottom - Scale(9, dpi)};
+        DrawTextUtf8(dc, footerStatus, footerText, dpi, 9,
+                     csv.state == CsvSaveState::Failed ? RGB(244, 149, 114) : muted, false,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        const int buttonTop = footer.top + Scale(10, dpi);
+        const int buttonHeight = Scale(42, dpi);
         const int closeWidth = Scale(92, dpi);
         const int folderWidth = Scale(148, dpi);
         const int fileWidth = Scale(132, dpi);
         closeButton_ = {width - margin - closeWidth, buttonTop,
-                        width - margin, buttonTop + footerHeight};
+                        width - margin, buttonTop + buttonHeight};
         folderButton_ = {closeButton_.left - gap - folderWidth, buttonTop,
-                         closeButton_.left - gap, buttonTop + footerHeight};
+                         closeButton_.left - gap, buttonTop + buttonHeight};
         fileButton_ = {folderButton_.left - gap - fileWidth, buttonTop,
-                       folderButton_.left - gap, buttonTop + footerHeight};
+                       folderButton_.left - gap, buttonTop + buttonHeight};
         DrawButton(dc, fileButton_, "打开记录文件", dpi, hoverFile_,
                    csv.state == CsvSaveState::Saved, false);
         DrawButton(dc, folderButton_, "打开记录文件夹", dpi, hoverFolder_, true, false);
@@ -2217,7 +2400,22 @@ private:
         if (dc) {
             RECT client = {};
             GetClientRect(hwnd_, &client);
-            DrawReport(dc, client, WindowDpi(hwnd_));
+            HDC memoryDc = CreateCompatibleDC(dc);
+            HBITMAP bitmap = CreateCompatibleBitmap(dc, client.right - client.left,
+                                                    client.bottom - client.top);
+            if (memoryDc && bitmap) {
+                const HGDIOBJ oldBitmap = SelectObject(memoryDc, bitmap);
+                DrawReport(memoryDc, client, WindowDpi(hwnd_));
+                BitBlt(dc, 0, 0, client.right - client.left, client.bottom - client.top,
+                       memoryDc, 0, 0, SRCCOPY);
+                SelectObject(memoryDc, oldBitmap);
+            } else {
+                DrawReport(dc, client, WindowDpi(hwnd_));
+            }
+            if (bitmap)
+                DeleteObject(bitmap);
+            if (memoryDc)
+                DeleteDC(memoryDc);
             EndPaint(hwnd_, &paint);
         }
     }
@@ -2276,6 +2474,15 @@ private:
             const UINT dpi = WindowDpi(hwnd_);
             info->ptMinTrackSize.x = Scale(1000, dpi);
             info->ptMinTrackSize.y = Scale(700, dpi);
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                         suggested->right - suggested->left,
+                         suggested->bottom - suggested->top,
+                         SWP_NOACTIVATE | SWP_NOZORDER);
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         case WM_MOUSEMOVE: {
@@ -3755,16 +3962,30 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
 bool GameSessionReportFeature::ConsumeOpenRequest()
 {
     const bool requested = impl_->openRequested.exchange(false, std::memory_order_acq_rel);
+#if defined(FPSOVERLAY_UI_QA)
+    static bool qaPreviewPending = [] {
+        wchar_t enabled[4] = {};
+        return GetEnvironmentVariableW(L"FPSOVERLAY_UI_QA_REPORT_PREVIEW",
+                                       enabled, static_cast<DWORD>(std::size(enabled))) > 0;
+    }();
+    if (!requested && !qaPreviewPending)
+        return false;
+#else
     if (!requested)
         return false;
+#endif
 
     std::shared_ptr<const SessionData> report = impl_->lastCompletedSession;
     if (!report) {
         std::lock_guard<std::mutex> lock(impl_->historyMutex);
         report = impl_->selectedHistorySession;
     }
-    if (report)
+    if (report) {
         impl_->standaloneReportWindow.Show(report);
+#if defined(FPSOVERLAY_UI_QA)
+        qaPreviewPending = false;
+#endif
+    }
     return true;
 }
 
