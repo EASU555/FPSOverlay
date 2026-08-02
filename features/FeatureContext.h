@@ -5,6 +5,10 @@
 struct FeatureContext {
     float fps = 0.0f;
     float frametimeMs = 0.0f;
+    float frameTimeOnePercentLowFps = 0.0f;
+    unsigned long long frameTimeSampleCount = 0;
+    DWORD frameTimeStatsProcessId = 0;
+    bool hasFrameTimeOnePercentLowFps = false;
 
     float cpuUsage = 0.0f;
     float cpuTempC = 0.0f;

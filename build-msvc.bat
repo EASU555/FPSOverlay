@@ -27,6 +27,18 @@ if "%VCVARS%"=="" (
 echo Setting up Visual Studio environment...
 call "%VCVARS%"
 
+REM Keep both embedded manifests synchronized with src\version.h.
+powershell -NoProfile -Command ^
+    "$h=Get-Content -Raw 'src\version.h';" ^
+    "$a=[regex]::Match($h,'#define VER_MAJOR ([0-9]+)').Groups[1].Value;" ^
+    "$b=[regex]::Match($h,'#define VER_MINOR ([0-9]+)').Groups[1].Value;" ^
+    "$c=[regex]::Match($h,'#define VER_PATCH ([0-9]+)').Groups[1].Value;" ^
+    "$expected=('{0}.{1}.{2}.0' -f $a,$b,$c);" ^
+    "foreach($file in @('src\app.manifest','src\app_qa.manifest')){" ^
+    "$text=Get-Content -Raw $file;" ^
+    "if($text -notmatch ('assemblyIdentity version=\"'+[regex]::Escape($expected)+'\"')){throw ($file+' version must be '+$expected)}}"
+if errorlevel 1 exit /b 1
+
 echo.
 echo Building FPS Overlay (Release x64)...
 echo.

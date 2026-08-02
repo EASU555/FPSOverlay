@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 // Background-only media hint used by the desktop visibility policy. It never
@@ -38,4 +39,5 @@ private:
     bool stopRequested_ = false;
     bool audioSnapshotValid_ = false;
     std::vector<DWORD> activeAudioProcessIds_;
+    std::unordered_map<DWORD, DWORD> processParents_;
 };

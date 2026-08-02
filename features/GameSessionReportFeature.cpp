@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <cwchar>
 #include <deque>
 #include <exception>
@@ -76,6 +77,26 @@ struct HardwareInfo {
     double totalMemoryGb = 0.0;
 };
 
+enum class CsvSaveState {
+    Disabled,
+    Pending,
+    Saved,
+    Failed,
+};
+
+struct CsvSaveStatus {
+    std::atomic<CsvSaveState> state{CsvSaveState::Disabled};
+    mutable std::mutex mutex;
+    std::filesystem::path path;
+    std::string error;
+};
+
+struct CsvSaveSnapshot {
+    CsvSaveState state = CsvSaveState::Disabled;
+    std::filesystem::path path;
+    std::string error;
+};
+
 struct SessionData {
     DWORD processId = 0;
     std::string processName;
@@ -111,11 +132,15 @@ struct SessionData {
     std::array<double, kFpsHistogramBins> fpsHistogramSums = {};
     double onePercentLowFps = 0.0;
     bool hasOnePercentLowFps = false;
+    bool onePercentLowFromFrameTimes = false;
+    unsigned long long onePercentLowFrameSamples = 0;
     double energyWh = 0.0;
     bool energyIncludesEstimate = false;
     double powerCoveragePercent = 0.0;
     bool sampleLimitReached = false;
     std::filesystem::path csvPath;
+    std::shared_ptr<CsvSaveStatus> csvSaveStatus =
+        std::make_shared<CsvSaveStatus>();
 };
 
 struct CsvJob {
@@ -137,6 +162,32 @@ struct WindowTitleSearch {
     DWORD processId = 0;
     std::wstring title;
 };
+
+CsvSaveSnapshot GetCsvSaveSnapshot(const SessionData& session)
+{
+    CsvSaveSnapshot snapshot;
+    if (!session.csvSaveStatus)
+        return snapshot;
+    snapshot.state = session.csvSaveStatus->state.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lock(session.csvSaveStatus->mutex);
+    snapshot.path = session.csvSaveStatus->path;
+    snapshot.error = session.csvSaveStatus->error;
+    return snapshot;
+}
+
+void SetCsvSaveStatus(const SessionData& session, CsvSaveState state,
+                      const std::filesystem::path& path = {},
+                      const std::string& error = {})
+{
+    if (!session.csvSaveStatus)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(session.csvSaveStatus->mutex);
+        session.csvSaveStatus->path = path;
+        session.csvSaveStatus->error = error;
+    }
+    session.csvSaveStatus->state.store(state, std::memory_order_release);
+}
 
 bool IsFinite(float value)
 {
@@ -222,7 +273,7 @@ HardwareInfo QueryStaticHardwareInfo()
 {
     HardwareInfo info;
 
-    const std::string productName = ReadRegistryString(
+    std::string productName = ReadRegistryString(
         HKEY_LOCAL_MACHINE,
         L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"ProductName");
     const std::string displayVersion = ReadRegistryString(
@@ -231,6 +282,12 @@ HardwareInfo QueryStaticHardwareInfo()
     const std::string build = ReadRegistryString(
         HKEY_LOCAL_MACHINE,
         L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"CurrentBuildNumber");
+    const long buildNumber = build.empty() ? 0 : std::strtol(build.c_str(), nullptr, 10);
+    if (buildNumber >= 22000) {
+        const size_t legacyName = productName.find("Windows 10");
+        if (legacyName != std::string::npos)
+            productName.replace(legacyName, strlen("Windows 10"), "Windows 11");
+    }
     if (!productName.empty()) {
         info.windowsVersion = productName;
         if (!displayVersion.empty())
@@ -535,7 +592,7 @@ void FinalizeLiveStatistics(SessionData& session)
     size_t fpsSamples = 0;
     for (const uint32_t count : session.fpsHistogramCounts)
         fpsSamples += count;
-    if (fpsSamples > 0) {
+    if (!session.onePercentLowFromFrameTimes && fpsSamples > 0) {
         size_t remaining = (std::max)(
             static_cast<size_t>(1),
             static_cast<size_t>(std::ceil(static_cast<double>(fpsSamples) * 0.01)));
@@ -568,6 +625,8 @@ void CalculateSessionStatistics(SessionData& session)
     session.validSampleDurationSeconds = 0.0;
     session.onePercentLowFps = 0.0;
     session.hasOnePercentLowFps = false;
+    session.onePercentLowFromFrameTimes = false;
+    session.onePercentLowFrameSamples = 0;
     for (size_t index = 0; index < static_cast<size_t>(MetricId::Count); ++index) {
         session.statistics[index] = CalculateStatistics(
             session.samples, static_cast<MetricId>(index));
@@ -800,8 +859,11 @@ std::string BuildCsv(const SessionData& session)
                << NumberOrNa(valid, stats.maximum) << ','
                << stats.validSamples << "\r\n";
     }
-    output << "FPS 1% Low（逐秒样本）," << NumberOrNa(session.hasOnePercentLowFps,
-                                                        session.onePercentLowFps) << ",,,\r\n\r\n";
+    output << (session.onePercentLowFromFrameTimes
+                   ? "FPS 1% Low（帧时间）," : "FPS 1% Low（逐秒样本）,")
+           << NumberOrNa(session.hasOnePercentLowFps,
+                         session.onePercentLowFps)
+           << ",,," << session.onePercentLowFrameSamples << "\r\n\r\n";
 
     output << "逐秒样本\r\n";
     output << "经过时间(秒),FPS,CPU占用(%),CPU温度(°C),CPU功耗(W),"
@@ -1211,6 +1273,7 @@ std::shared_ptr<SessionData> LoadSessionCsv(const std::filesystem::path& path,
     Section section = Section::Summary;
     auto session = std::make_shared<SessionData>();
     session->csvPath = path;
+    SetCsvSaveStatus(*session, CsvSaveState::Saved, path);
     std::string line;
     size_t parsedStatisticsRows = 0;
     while (true) {
@@ -1297,6 +1360,14 @@ std::shared_ptr<SessionData> LoadSessionCsv(const std::filesystem::path& path,
             if (fields[0].rfind("FPS 1% Low", 0) == 0) {
                 session->hasOnePercentLowFps =
                     ParseNumber(fields[1], session->onePercentLowFps);
+                session->onePercentLowFromFrameTimes =
+                    fields[0].find("帧时间") != std::string::npos;
+                double frameSamples = 0.0;
+                if (fields.size() >= 5 && ParseNumber(fields[4], frameSamples) &&
+                    frameSamples > 0.0) {
+                    session->onePercentLowFrameSamples =
+                        static_cast<unsigned long long>(frameSamples);
+                }
                 continue;
             }
             if (fields.size() >= 5) {
@@ -1640,6 +1711,11 @@ public:
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
         ShowWindow(hwnd_, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd_);
+        const CsvSaveSnapshot csv = GetCsvSaveSnapshot(*session_);
+        if (csv.state == CsvSaveState::Pending)
+            SetTimer(hwnd_, 1, 250, nullptr);
+        else
+            KillTimer(hwnd_, 1);
         InvalidateRect(hwnd_, nullptr, FALSE);
         UpdateWindow(hwnd_);
     }
@@ -2028,7 +2104,9 @@ private:
             {"平均 FPS", StatText(fps, false, " FPS"),
              "有效样本 " + std::to_string(fps.validSamples), RGB(78, 180, 255)},
             {"1% Low FPS", LowFpsText(*session_),
-             "不是单个最低值", RGB(145, 112, 255)},
+             session_->onePercentLowFromFrameTimes
+                 ? "基于 ETW 帧时间" : "基于逐秒样本",
+             RGB(145, 112, 255)},
             {"CPU 最高温度", StatText(cpuTemp, true, " °C"),
              "平均 " + StatText(cpuTemp, false, " °C"), RGB(73, 221, 175)},
             {"GPU 最高温度", StatText(gpuTemp, true, " °C"),
@@ -2085,9 +2163,26 @@ private:
         RECT path = {detail.left + (detail.right - detail.left) / 2 + Scale(16, dpi),
                      detail.top + Scale(30, dpi), detail.right - Scale(16, dpi),
                      detail.bottom - Scale(10, dpi)};
-        DrawTextUtf8(dc, session_->csvPath.empty()
-                         ? "记录文件：未保存（自动保存已关闭）"
-                         : "记录文件：" + WideToUtf8(session_->csvPath.wstring()),
+        const CsvSaveSnapshot csv = GetCsvSaveSnapshot(*session_);
+        std::string csvText;
+        switch (csv.state) {
+        case CsvSaveState::Pending:
+            csvText = "记录文件：正在后台保存...";
+            break;
+        case CsvSaveState::Saved:
+            csvText = "记录文件：" + WideToUtf8(csv.path.wstring());
+            break;
+        case CsvSaveState::Failed:
+            csvText = "记录文件：保存失败";
+            if (!csv.error.empty())
+                csvText += "（" + csv.error + "）";
+            break;
+        case CsvSaveState::Disabled:
+        default:
+            csvText = "记录文件：未保存（自动保存已关闭）";
+            break;
+        }
+        DrawTextUtf8(dc, csvText,
                      path, dpi, 9, muted, false,
                      DT_LEFT | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
 
@@ -2109,7 +2204,8 @@ private:
                          closeButton_.left - gap, buttonTop + footerHeight};
         fileButton_ = {folderButton_.left - gap - fileWidth, buttonTop,
                        folderButton_.left - gap, buttonTop + footerHeight};
-        DrawButton(dc, fileButton_, "打开记录文件", dpi, hoverFile_, !session_->csvPath.empty(), false);
+        DrawButton(dc, fileButton_, "打开记录文件", dpi, hoverFile_,
+                   csv.state == CsvSaveState::Saved, false);
         DrawButton(dc, folderButton_, "打开记录文件夹", dpi, hoverFolder_, true, false);
         DrawButton(dc, closeButton_, "关闭", dpi, hoverClose_, true, true);
     }
@@ -2136,16 +2232,31 @@ private:
 
     void OpenFile() const
     {
-        if (session_ && !session_->csvPath.empty())
-            ShellExecuteW(hwnd_, L"open", session_->csvPath.c_str(), nullptr, nullptr,
-                          SW_SHOWNORMAL);
+        if (!session_)
+            return;
+        const CsvSaveSnapshot csv = GetCsvSaveSnapshot(*session_);
+        if (csv.state != CsvSaveState::Saved || csv.path.empty())
+            return;
+        std::error_code fileError;
+        if (!std::filesystem::is_regular_file(csv.path, fileError) || fileError) {
+            MessageBoxW(hwnd_, L"记录文件不存在或尚未写入完成。",
+                        L"FPSOverlay", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        const HINSTANCE result = ShellExecuteW(
+            hwnd_, L"open", csv.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(result) <= 32) {
+            MessageBoxW(hwnd_, L"无法打开记录文件。", L"FPSOverlay",
+                        MB_OK | MB_ICONWARNING);
+        }
     }
 
     void UpdateHover(POINT point)
     {
         const bool close = PtInRect(&closeButton_, point) != FALSE;
         const bool folder = PtInRect(&folderButton_, point) != FALSE;
-        const bool file = session_ && !session_->csvPath.empty() &&
+        const bool file = session_ &&
+                          GetCsvSaveSnapshot(*session_).state == CsvSaveState::Saved &&
                           PtInRect(&fileButton_, point) != FALSE;
         if (close == hoverClose_ && folder == hoverFolder_ && file == hoverFile_)
             return;
@@ -2155,7 +2266,7 @@ private:
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
-    LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
+    LRESULT HandleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
     {
         switch (message) {
         case WM_ERASEBKGND:
@@ -2188,7 +2299,8 @@ private:
                 Hide();
             } else if (PtInRect(&folderButton_, point)) {
                 OpenFolder();
-            } else if (session_ && !session_->csvPath.empty() &&
+            } else if (session_ &&
+                       GetCsvSaveSnapshot(*session_).state == CsvSaveState::Saved &&
                        PtInRect(&fileButton_, point)) {
                 OpenFile();
             }
@@ -2203,17 +2315,34 @@ private:
         case WM_PAINT:
             OnPaint();
             return 0;
+        case WM_TIMER:
+            if (wParam == 1 && session_) {
+                const CsvSaveSnapshot csv = GetCsvSaveSnapshot(*session_);
+                if (csv.state != CsvSaveState::Pending)
+                    KillTimer(hwnd, 1);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            break;
         case WM_CLOSE:
             Hide();
             return 0;
         case WM_DESTROY:
-            hwnd_ = nullptr;
-            session_.reset();
+            KillTimer(hwnd, 1);
             return 0;
+        case WM_NCDESTROY: {
+            const LRESULT result = DefWindowProcW(hwnd, message, wParam, lParam);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if (hwnd_ == hwnd) {
+                hwnd_ = nullptr;
+                session_.reset();
+            }
+            return result;
+        }
         default:
             break;
         }
-        return DefWindowProcW(hwnd_, message, wParam, lParam);
+        return DefWindowProcW(hwnd, message, wParam, lParam);
     }
 
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message,
@@ -2228,7 +2357,7 @@ private:
             self->hwnd_ = hwnd;
         }
         if (self)
-            return self->HandleMessage(message, wParam, lParam);
+            return self->HandleMessage(hwnd, message, wParam, lParam);
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
 
@@ -2596,6 +2725,17 @@ struct GameSessionReportFeature::Impl {
         if (!activeSession || now - activeSession->lastSampleTick < kSampleIntervalMs)
             return;
         activeSession->lastSampleTick = now;
+        if (context.hasFrameTimeOnePercentLowFps &&
+            context.frameTimeStatsProcessId == activeSession->processId &&
+            IsFinite(context.frameTimeOnePercentLowFps) &&
+            context.frameTimeOnePercentLowFps > 0.0f) {
+            activeSession->onePercentLowFps =
+                context.frameTimeOnePercentLowFps;
+            activeSession->hasOnePercentLowFps = true;
+            activeSession->onePercentLowFromFrameTimes = true;
+            activeSession->onePercentLowFrameSamples =
+                context.frameTimeSampleCount;
+        }
         GameSessionSample sample = MakeSample(context, now);
         AccumulateLiveSample(*activeSession, sample);
         if (activeSession->samples.size() >= kMaxSamples) {
@@ -2656,6 +2796,14 @@ struct GameSessionReportFeature::Impl {
                             lastWriterError = error.empty() ? "保存报告失败" : error;
                         }
                     }
+                    if (job.session) {
+                        SetCsvSaveStatus(
+                            *job.session,
+                            success ? CsvSaveState::Saved : CsvSaveState::Failed,
+                            success ? job.session->csvPath : std::filesystem::path{},
+                            success ? std::string{} :
+                                (error.empty() ? "保存报告失败" : error));
+                    }
                     if (success)
                         QueueHistoryRefresh();
                 }
@@ -2677,10 +2825,18 @@ struct GameSessionReportFeature::Impl {
         if (!session)
             return;
         std::lock_guard<std::mutex> lock(writerMutex);
-        if (!EnsureWriterStartedLocked())
+        if (!EnsureWriterStartedLocked()) {
+            SetCsvSaveStatus(*session, CsvSaveState::Failed, {},
+                             "无法启动报告写入线程");
             return;
-        if (writerQueue.size() >= 4)
-            writerQueue.pop_front();
+        }
+        if (writerQueue.size() >= 4) {
+            const std::string error = "报告写入队列已满，本局 CSV 未保存";
+            SetCsvSaveStatus(*session, CsvSaveState::Failed, {}, error);
+            std::lock_guard<std::mutex> statusLock(writerStatusMutex);
+            lastWriterError = error;
+            return;
+        }
         writerQueue.push_back(CsvJob{session});
         writerCondition.notify_one();
     }
@@ -2711,7 +2867,13 @@ struct GameSessionReportFeature::Impl {
             FinalizeLiveStatistics(session);
         else
             CalculateSessionStatistics(session);
-        session.csvPath = BuildCsvPath(session);
+        if (saveCsv && !session.samples.empty()) {
+            session.csvPath = BuildCsvPath(session);
+            SetCsvSaveStatus(session, CsvSaveState::Pending, session.csvPath);
+        } else {
+            session.csvPath.clear();
+            SetCsvSaveStatus(session, CsvSaveState::Disabled);
+        }
         auto completed = std::shared_ptr<SessionData>(std::move(activeSession));
         lastCompletedSession = completed;
         SelectCurrentSession();
@@ -2921,8 +3083,13 @@ struct GameSessionReportFeature::Impl {
         autoOpenTest.activeSession->samples.push_back(last);
         autoOpenTest.FinalizeActive(autoOpenTest.activeSession->startTick + 32000,
                                     CurrentLocalTime(), true);
-        if (!autoOpenTest.openRequested.load(std::memory_order_acquire))
+        if (!autoOpenTest.openRequested.load(std::memory_order_acquire) ||
+            !autoOpenTest.lastCompletedSession ||
+            GetCsvSaveSnapshot(*autoOpenTest.lastCompletedSession).state !=
+                CsvSaveState::Disabled ||
+            !autoOpenTest.lastCompletedSession->csvPath.empty()) {
             return false;
+        }
 
         Impl gameSwitchTest;
         gameSwitchTest.saveCsv = false;
@@ -2975,8 +3142,10 @@ struct GameSessionReportFeature::Impl {
             firstCollisionPath != secondCollisionPath;
         session->csvPath = ReportDirectory() /
             (L"QA_中文路径_" + std::to_wstring(GetCurrentProcessId()) + L".csv");
+        SetCsvSaveStatus(*session, CsvSaveState::Pending, session->csvPath);
         test.QueueCsv(session);
         test.StopThreads();
+        const CsvSaveSnapshot savedStatus = GetCsvSaveSnapshot(*session);
 
         unsigned char bom[3] = {};
         std::ifstream file(session->csvPath, std::ios::binary);
@@ -2993,7 +3162,9 @@ struct GameSessionReportFeature::Impl {
             ReadHistoryEntry(session->csvPath, historyEntry, entryReadError);
         std::error_code removeError;
         std::filesystem::remove(session->csvPath, removeError);
-        return validBom && energyUnitValid && formulaEscapingValid &&
+        return validBom && savedStatus.state == CsvSaveState::Saved &&
+               savedStatus.path == session->csvPath &&
+               energyUnitValid && formulaEscapingValid &&
                collisionProtectionValid && test.lastWriterError.empty() && loaded &&
                loaded->gameName == session->gameName &&
                loaded->processName == session->processName &&
@@ -3391,15 +3562,30 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
                                "长时会话曲线已自动降采样；统计、功耗覆盖率和耗电量仍基于完整逐秒样本。");
             ImGui::PopTextWrapPos();
         }
-        const std::string csvPath = WideToUtf8(report->csvPath.wstring());
-        const std::string csvFileName = WideToUtf8(report->csvPath.filename().wstring());
+        const CsvSaveSnapshot csv = GetCsvSaveSnapshot(*report);
+        const std::string csvPath = WideToUtf8(csv.path.wstring());
+        const std::string csvFileName = WideToUtf8(csv.path.filename().wstring());
         ImGui::Separator();
         const float openFolderWidth = ImGui::CalcTextSize("打开文件夹").x +
                                       ImGui::GetStyle().FramePadding.x * 2.0f + 4.0f;
-        const char* displayedFileName = csvFileName.empty()
-            ? "尚未保存" : csvFileName.c_str();
+        std::string displayedFileName;
+        switch (csv.state) {
+        case CsvSaveState::Pending:
+            displayedFileName = "正在后台保存...";
+            break;
+        case CsvSaveState::Saved:
+            displayedFileName = csvFileName.empty() ? "已保存" : csvFileName;
+            break;
+        case CsvSaveState::Failed:
+            displayedFileName = "保存失败";
+            break;
+        case CsvSaveState::Disabled:
+        default:
+            displayedFileName = "未保存（自动保存已关闭）";
+            break;
+        }
         const float fileInlineMinimum = ImGui::CalcTextSize("记录文件").x +
-            ImGui::CalcTextSize(displayedFileName).x + openFolderWidth +
+            ImGui::CalcTextSize(displayedFileName.c_str()).x + openFolderWidth +
             ImGui::GetStyle().ItemSpacing.x + ImGui::GetStyle().CellPadding.x * 4.0f;
         if (ImGui::GetContentRegionAvail().x >= fileInlineMinimum &&
             ImGui::BeginTable("##game_report_file_row", 2,
@@ -3410,7 +3596,7 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
             ImGui::TableNextColumn();
             SettingsUi::Muted("记录文件");
             ImGui::SameLine();
-            ImGui::TextUnformatted(displayedFileName);
+            ImGui::TextUnformatted(displayedFileName.c_str());
             if (!csvPath.empty() && ImGui::IsItemHovered()) {
                 ImGui::BeginTooltip();
                 ImGui::TextWrapped("%s", csvPath.c_str());
@@ -3418,28 +3604,29 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
             }
             ImGui::TableNextColumn();
             if (ImGui::Button("打开文件夹")) {
-                const std::filesystem::path folder = report->csvPath.parent_path();
+                const std::filesystem::path folder = csv.path.empty()
+                    ? ReportDirectory() : csv.path.parent_path();
                 ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
             ImGui::EndTable();
         } else {
             SettingsUi::Muted("记录文件");
-            ImGui::TextWrapped("%s", displayedFileName);
+            ImGui::TextWrapped("%s", displayedFileName.c_str());
             if (!csvPath.empty() && ImGui::IsItemHovered()) {
                 ImGui::BeginTooltip();
                 ImGui::TextWrapped("%s", csvPath.c_str());
                 ImGui::EndTooltip();
             }
             if (ImGui::Button("打开文件夹")) {
-                const std::filesystem::path folder = report->csvPath.parent_path();
+                const std::filesystem::path folder = csv.path.empty()
+                    ? ReportDirectory() : csv.path.parent_path();
                 ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr,
                               SW_SHOWNORMAL);
             }
         }
-        std::lock_guard<std::mutex> statusLock(impl_->writerStatusMutex);
-        if (!impl_->lastWriterError.empty()) {
+        if (csv.state == CsvSaveState::Failed && !csv.error.empty()) {
             ImGui::TextColored(SettingsUi::Warning(), "CSV 保存失败：%s",
-                               impl_->lastWriterError.c_str());
+                               csv.error.c_str());
         }
     }
     SettingsUi::EndCard();
@@ -3452,9 +3639,11 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
     const MetricStatistics& ramUsage = Stats(*report, MetricId::RamUsagePercent);
     const MetricStatistics& systemPower = Stats(*report, MetricId::SystemPower);
     const std::string fpsValue = FormatMetricAverage(fps, "", 1);
+    const std::string lowFpsSource = report->onePercentLowFromFrameTimes
+        ? "帧时间 1% Low " : "逐秒 1% Low ";
     const std::string fpsDetail = report->hasOnePercentLowFps
-        ? "逐秒 1% Low " + NumberOrNa(true, report->onePercentLowFps, 1)
-        : "逐秒 1% Low N/A";
+        ? lowFpsSource + NumberOrNa(true, report->onePercentLowFps, 1)
+        : lowFpsSource + "N/A";
     const std::string cpuValue = FormatMetricAverage(cpuUsage, "%", 1);
     const std::string cpuDetail =
         "平均温度 " + FormatMetricAverage(cpuTemperature, "°C", 1);

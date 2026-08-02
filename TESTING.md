@@ -1117,3 +1117,34 @@
 - [x] 运行时记录视频检测开关变化，便于确认设置页修改是否实际生效。
 - [x] Release x64 与 `FPSOVERLAY_UI_QA` v1.10.51 均以 `/W4 /permissive- /Zi` 无警告编译通过。
 - [x] QA 构建启动后保持响应 4 秒并正常结束；未启动正式 Release。
+
+## v1.10.53 对抗性审查稳定性修复
+
+- [x] 修改前完整归档 v1.10.52 到 `旧版本归档\2026-08-02_1936_v1.10.52_对抗性审查修复前`。
+- [x] 复核最新实测 `20260802-190606_Client-Win64-Shipping.exe.csv`，确认旧实现把首次恢复呈现计算成 `0.05 FPS`，并污染最低 FPS 和逐秒 1% Low。
+- [x] QA 合成约 62.5 FPS 的 DXGI Present，再插入 30 秒事件空档；稳定 FPS 和帧时间 1% Low 均在合理范围，空档后 FPS 立即失效为 0。
+- [x] FeatureContext 只接收 ETW 已缓存的帧时间 1% Low、样本数和 PID；游戏报告 Feature 未增加 ETW、LHWM、WMI 或其他同步查询。
+- [x] `obs.exe`、`obs64.exe` 和 `obs-browser-page.exe` 已加入非游戏排除；QA 分类断言通过。
+- [x] ASUS ATKACPI 使用 `FILE_FLAG_OVERLAPPED`、750ms 等待、`CancelIoEx` 和故障隔离；ASUS WMI DSTS 使用有限等待和冷却。
+- [x] VideoFullscreenDetector 的 Toolhelp 进程快照只在 500ms 后台工作线程执行，主循环只读取活动音频 PID 与进程树缓存。
+- [x] QA 持久化自检验证自动保存关闭时路径为空且状态为未保存，异步写入完成后状态变为成功、路径可用且 UTF-8 BOM/中文回读正常。
+- [x] CSV 队列达到上限时不再弹出旧任务，而是将当前会话标记为失败并保留错误原因。
+- [x] 独立报告窗口在 `WM_NCDESTROY` 使用真实 HWND 并清除用户数据；等待保存时定时刷新，成功前禁用打开文件。
+- [x] 托盘线程不再读取主线程普通全局 HWND；命令目标通过原子发布，并验证窗口属于当前进程和 `FPSOverlay` 类。
+- [x] 双 QA 实例测试：第一实例保持运行，第二实例验证路径和权限后以代码 0 退出。
+- [x] 预先抢占 `Local\FPSOverlay.UiQa.Singleton` 后启动 QA：程序等待验证后仍正常创建窗口、保持响应并正常退出。
+- [x] Windows 11 名称按 build `>= 22000` 修正；Release/QA manifest 为 `1.10.53.0`，构建脚本增加 `version.h` 一致性检查。
+- [x] `FPSOVERLAY_UI_QA` v1.10.53 以 `/W4 /permissive- /Zi` 无警告编译通过；运行 5 秒保持响应，全部内置自检通过并通过 `WM_CLOSE` 以代码 0 退出。
+- [x] Release v1.10.53 以 `/W4 /permissive- /Zi` 无警告编译通过；`FileVersion=1.10.53.0`，`ProductVersion=v1.10.53 (2026-08-02 19:52)`。
+- [x] 发布目录根部 `overlay.exe` 与 `overlay_v1.10.53_20260802-1952.exe` SHA256 一致：`7DF8E98688E8205D121E7F9073AAE74A02424E10CFCDA11C77C4DFB811D6BED2`。
+- [x] Windows ZIP SHA256 为 `AF97AD2DDAAB9C1365925737EEB58BB50AE9A488EA278EB3F2413C76C953E15C`。
+- [x] 当前版本与发布目录的源码 ZIP 已同步，包含 126 个 Git 跟踪文件，不包含 build、日志、配置、游戏报告或功耗记录。
+- [x] 与 v1.10.52 归档逐字符比较，游戏加加 `drawSeg()` 及同段指标调用内容完全一致。
+- [ ] 用户实机休眠/唤醒后等待至少 30 秒，确认 ASUS 风扇数据可恢复或显示 N/A，程序、托盘和退出操作不再卡死。
+- [ ] 用户实机运行游戏后核对帧时间 1% Low，确认不再出现首次采样 `0.05 FPS` 一类伪低值。
+- [ ] 关闭自动保存 CSV 后结束游戏，确认独立报告显示“未保存”，打开记录文件保持禁用。
+- [ ] 开启自动保存后结束游戏，确认窗口先显示“正在后台保存”，成功后按钮自动可用。
+- [ ] 运行 OBS 和真实游戏，确认 OBS 不生成游戏报告且真实游戏仍被正确锁定。
+- [ ] 开启视频全屏识别复测 B 站客户端三态，确认后台进程树缓存没有改变原识别结果。
+- [ ] 确认游戏加加、Steam、垂直和水平 Overlay 的指标顺序与绘制样式无变化。
+- [x] Codex 未启动 v1.10.53 正式 Release；只运行 `FPSOVERLAY_UI_QA`。

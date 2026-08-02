@@ -153,6 +153,7 @@ void VideoFullscreenDetector::SetEnabled(bool enabled)
         stopRequested_ = false;
         audioSnapshotValid_ = false;
         activeAudioProcessIds_.clear();
+        processParents_.clear();
         try {
             worker_ = std::thread(&VideoFullscreenDetector::WorkerMain, this);
         } catch (...) {
@@ -174,6 +175,7 @@ void VideoFullscreenDetector::SetEnabled(bool enabled)
     stopRequested_ = false;
     audioSnapshotValid_ = false;
     activeAudioProcessIds_.clear();
+    processParents_.clear();
 }
 
 bool VideoFullscreenDetector::IsVideoFullscreen(
@@ -237,12 +239,16 @@ void VideoFullscreenDetector::WorkerMain()
         }
 
         std::vector<DWORD> activePids;
+        ProcessParentMap processParents;
         const bool scanOk = comReady && CollectActiveAudioProcesses(activePids);
+        const bool processScanOk = BuildProcessParentMap(processParents);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopRequested_)
                 break;
             activeAudioProcessIds_ = std::move(activePids);
+            processParents_ = processScanOk
+                ? std::move(processParents) : ProcessParentMap{};
             audioSnapshotValid_ = scanOk;
         }
     }
@@ -316,20 +322,15 @@ bool VideoFullscreenDetector::CollectActiveAudioProcesses(
 
 bool VideoFullscreenDetector::HasMatchingAudioSession(DWORD pid) const
 {
-    std::vector<DWORD> activePids;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        activePids = activeAudioProcessIds_;
-    }
-    if (activePids.empty())
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (activeAudioProcessIds_.empty())
         return false;
 
-    ProcessParentMap parents;
-    const bool haveParents = BuildProcessParentMap(parents);
-    for (DWORD activePid : activePids) {
+    const bool haveParents = !processParents_.empty();
+    for (DWORD activePid : activeAudioProcessIds_) {
         if (activePid == pid)
             return true;
-        if (haveParents && IsProcessTreeRelated(pid, activePid, parents))
+        if (haveParents && IsProcessTreeRelated(pid, activePid, processParents_))
             return true;
     }
     return false;

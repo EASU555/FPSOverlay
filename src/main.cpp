@@ -48,7 +48,9 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include <array>
 #include <map>
+#include <new>
 #include <algorithm>
 #include <utility>
 #include <fstream>
@@ -1323,6 +1325,7 @@ static void StartSettingsTrace(const char* source)
 
 static HINSTANCE      g_hInstance = nullptr;
 static HWND           g_hwnd     = nullptr;
+static std::atomic<HWND> g_commandTargetHwnd{nullptr};
 static std::atomic<HWND> g_trayHwnd{nullptr};
 static NOTIFYICONDATAW g_nid     = {};
 static std::thread     g_trayThread;
@@ -1336,6 +1339,24 @@ static RECT           g_overlayBounds = {0, 0, 0, 0};  // ImGui overlay bounds f
 static RECT           g_liveSettingsBounds = {0, 0, 0, 0}; // Live settings window bounds for hit-testing
 static bool           g_isDragging = false;            // True when user is dragging the overlay
 static bool           g_overlayForceCornerSnap = false; // one shot: snap to corner preset (after Reset Position)
+
+static void PublishCommandTargetWindow(HWND hwnd)
+{
+    g_commandTargetHwnd.store(hwnd, std::memory_order_release);
+}
+
+static bool IsCurrentProcessCommandWindow(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+        return false;
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+    if (processId != GetCurrentProcessId())
+        return false;
+    char className[64] = {};
+    return GetClassNameA(hwnd, className, static_cast<int>(sizeof(className))) > 0 &&
+           strcmp(className, "FPSOverlay") == 0;
+}
 
 // ── Hardware info ──
 static char g_cpuName[256] = "Unknown";
@@ -1353,6 +1374,11 @@ static TRACEHANDLE      g_etwTrace   = 0;
 static std::thread      g_etwThread;
 static std::atomic<bool>  g_etwRunning{false};
 static std::atomic<float> g_gameFps{0.0f};
+static std::atomic<ULONGLONG> g_gameFpsSampleTick{0};
+static std::atomic<float> g_frameTimeOnePercentLowFps{0.0f};
+static std::atomic<unsigned long long> g_frameTimeSampleCount{0};
+static std::atomic<DWORD> g_frameTimeStatsProcessId{0};
+static std::atomic<unsigned long long> g_frameTimeResetGeneration{0};
 static std::atomic<float> g_autoGameFps{0.0f};
 static std::atomic<DWORD> g_targetPid{0};
 static std::atomic<DWORD> g_autoTargetPid{0};
@@ -1361,6 +1387,26 @@ static bool               g_etwAvailable = false;
 static bool               g_isAdmin = false;      // running as administrator?
 static double              g_qpcFreq     = 1.0;
 static char               g_targetProcessName[768] = "";  // UTF-8: tracked process (exe + description)
+
+static float GetFreshGameFps(ULONGLONG maxAgeMs = 2500)
+{
+    const ULONGLONG sampleTick =
+        g_gameFpsSampleTick.load(std::memory_order_acquire);
+    if (sampleTick == 0 || GetTickCount64() - sampleTick > maxAgeMs)
+        return 0.0f;
+    const float fps = g_gameFps.load(std::memory_order_relaxed);
+    return std::isfinite(fps) && fps > 0.0f ? fps : 0.0f;
+}
+
+static void ResetGameFpsForTargetChange()
+{
+    g_gameFps.store(0.0f, std::memory_order_relaxed);
+    g_gameFpsSampleTick.store(0, std::memory_order_release);
+    g_frameTimeOnePercentLowFps.store(0.0f, std::memory_order_relaxed);
+    g_frameTimeSampleCount.store(0, std::memory_order_relaxed);
+    g_frameTimeStatsProcessId.store(0, std::memory_order_release);
+    g_frameTimeResetGeneration.fetch_add(1, std::memory_order_release);
+}
 
 // ── CPU temperature (WMI) ──
 static float g_cpuTemp = 0.0f;
@@ -2040,6 +2086,107 @@ static bool IsRunningAsAdmin()
     return isAdmin != FALSE;
 }
 
+static bool QueryProcessElevation(HANDLE process, bool* elevatedOut)
+{
+    if (!process || !elevatedOut)
+        return false;
+    *elevatedOut = false;
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token))
+        return false;
+    TOKEN_ELEVATION elevation = {};
+    DWORD returned = 0;
+    const bool success = GetTokenInformation(
+        token, TokenElevation, &elevation, sizeof(elevation), &returned) != FALSE;
+    CloseHandle(token);
+    if (success)
+        *elevatedOut = elevation.TokenIsElevated != FALSE;
+    return success;
+}
+
+static bool IsVerifiedExistingInstanceWindow(HWND window)
+{
+    if (!window || !IsWindow(window))
+        return false;
+    char className[64] = {};
+    if (GetClassNameA(window, className, static_cast<int>(sizeof(className))) <= 0 ||
+        strcmp(className, "FPSOverlay") != 0) {
+        return false;
+    }
+
+    DWORD processId = 0;
+    GetWindowThreadProcessId(window, &processId);
+    if (processId == 0 || processId == GetCurrentProcessId())
+        return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process)
+        return false;
+
+    std::vector<wchar_t> existingPath(32768, L'\0');
+    DWORD existingLength = static_cast<DWORD>(existingPath.size());
+    const bool haveExistingPath = QueryFullProcessImageNameW(
+        process, 0, existingPath.data(), &existingLength) != FALSE;
+    bool existingElevated = false;
+    const bool haveElevation = QueryProcessElevation(process, &existingElevated);
+    CloseHandle(process);
+    bool currentElevated = false;
+    if (!haveExistingPath || !haveElevation ||
+        !QueryProcessElevation(GetCurrentProcess(), &currentElevated) ||
+        existingElevated != currentElevated) {
+        return false;
+    }
+
+    std::vector<wchar_t> currentPath(32768, L'\0');
+    const DWORD currentLength = GetModuleFileNameW(
+        nullptr, currentPath.data(), static_cast<DWORD>(currentPath.size()));
+    if (currentLength == 0 || currentLength >= currentPath.size())
+        return false;
+    return _wcsicmp(existingPath.data(), currentPath.data()) == 0;
+}
+
+static HWND FindVerifiedExistingInstanceWindow()
+{
+    HWND after = nullptr;
+    while ((after = FindWindowExA(nullptr, after, "FPSOverlay", nullptr)) != nullptr) {
+        if (IsVerifiedExistingInstanceWindow(after))
+            return after;
+    }
+    return nullptr;
+}
+
+static PSECURITY_DESCRIPTOR BuildSingletonSecurityDescriptor()
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return nullptr;
+    DWORD bytes = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &bytes);
+    std::vector<BYTE> tokenUser(bytes);
+    if (bytes == 0 || !GetTokenInformation(
+            token, TokenUser, tokenUser.data(), bytes, &bytes)) {
+        CloseHandle(token);
+        return nullptr;
+    }
+    CloseHandle(token);
+
+    LPWSTR sidText = nullptr;
+    const auto* user = reinterpret_cast<const TOKEN_USER*>(tokenUser.data());
+    if (!ConvertSidToStringSidW(user->User.Sid, &sidText))
+        return nullptr;
+    const wchar_t* integrity = IsRunningAsAdmin() ? L"HI" : L"ME";
+    const std::wstring sddl =
+        std::wstring(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;") + sidText +
+        L")S:(ML;;NW;;;" + integrity + L")";
+    LocalFree(sidText);
+
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
+        return nullptr;
+    }
+    return descriptor;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Windows logon auto-start task
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2596,6 +2743,7 @@ static bool IsKnownDesktopProcess(const char* exeName)
         "gameguard.des", "gameguard.exe", "gamemon.des", "gamemon64.des",
         "easyanticheat.exe", "easyanticheat_eos.exe",
         "beservice.exe", "beservice_x64.exe", "start_protected_game.exe",
+        "obs.exe", "obs64.exe", "obs-browser-page.exe",
         "bilibili.exe", "potplayermini64.exe", "potplayermini.exe", "vlc.exe",
         "snippingtool.exe", "pickerhost.exe", "screenclippinghost.exe",
         "wallpaper64.exe", "wallpaper32.exe", "wallpaperservice32.exe"
@@ -2987,7 +3135,7 @@ static void UpdateDesktopVisibilityDecision(
     const float directFps =
         foreground.pid != 0 &&
         foreground.pid == g_targetPid.load(std::memory_order_relaxed)
-            ? g_gameFps.load(std::memory_order_relaxed)
+            ? GetFreshGameFps()
             : 0.0f;
     const float automaticFps =
         foreground.pid != 0 &&
@@ -3093,6 +3241,9 @@ static IWbemServices*  g_pAsusWmiServices = nullptr;
 static bool            g_asusWmiInitialized = false;
 static HANDLE          g_hAsusAtkAcpi = INVALID_HANDLE_VALUE;
 static ULONGLONG       g_lastAsusAtkOpenAttemptMs = 0;
+static std::mutex      g_asusAtkIoMutex;
+static std::atomic<bool> g_asusAtkIoQuarantined{false};
+static std::atomic<ULONGLONG> g_asusWmiCooldownUntil{0};
 
 static const DWORD ASUS_WMI_DEVID_CPU_FAN_CTRL = 0x00110013;
 static const DWORD ASUS_WMI_DEVID_GPU_FAN_CTRL = 0x00110014;
@@ -3120,6 +3271,8 @@ static DWORD ReadLe32(const BYTE* src)
 
 static bool InitAsusAtkAcpi()
 {
+    if (g_asusAtkIoQuarantined.load(std::memory_order_acquire))
+        return false;
     if (g_hAsusAtkAcpi != INVALID_HANDLE_VALUE)
         return true;
 
@@ -3133,7 +3286,7 @@ static bool InitAsusAtkAcpi()
                                  FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  nullptr,
                                  OPEN_EXISTING,
-                                 FILE_ATTRIBUTE_NORMAL,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                                  nullptr);
     if (g_hAsusAtkAcpi == INVALID_HANDLE_VALUE)
         return false;
@@ -3142,32 +3295,76 @@ static bool InitAsusAtkAcpi()
 
 static bool QueryAsusAtkAcpiDeviceStatus(DWORD deviceId, DWORD* firstDwordOut, DWORD* adjustedStatusOut)
 {
-    if (!firstDwordOut || !adjustedStatusOut || !InitAsusAtkAcpi())
+    if (!firstDwordOut || !adjustedStatusOut)
         return false;
 
-    BYTE inBuf[16] = {};
-    BYTE outBuf[16] = {};
+    std::lock_guard<std::mutex> ioLock(g_asusAtkIoMutex);
+    if (!InitAsusAtkAcpi())
+        return false;
+
+    struct AsyncIo {
+        OVERLAPPED overlapped = {};
+        BYTE inBuf[16] = {};
+        BYTE outBuf[16] = {};
+    };
+    auto* operation = new (std::nothrow) AsyncIo();
+    if (!operation)
+        return false;
+    operation->overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!operation->overlapped.hEvent) {
+        delete operation;
+        return false;
+    }
+
     DWORD returned = 0;
 
-    WriteLe32(inBuf + 0, ASUS_ATKACPI_METHOD_DSTS);
-    WriteLe32(inBuf + 4, 8);
-    WriteLe32(inBuf + 8, deviceId);
-    WriteLe32(inBuf + 12, 0);
+    WriteLe32(operation->inBuf + 0, ASUS_ATKACPI_METHOD_DSTS);
+    WriteLe32(operation->inBuf + 4, 8);
+    WriteLe32(operation->inBuf + 8, deviceId);
+    WriteLe32(operation->inBuf + 12, 0);
 
-    if (!DeviceIoControl(g_hAsusAtkAcpi,
-                         ASUS_ATKACPI_IOCTL,
-                         inBuf,
-                         sizeof(inBuf),
-                         outBuf,
-                         sizeof(outBuf),
-                         &returned,
-                         nullptr) || returned < 4) {
+    const BOOL started = DeviceIoControl(
+        g_hAsusAtkAcpi, ASUS_ATKACPI_IOCTL,
+        operation->inBuf, sizeof(operation->inBuf),
+        operation->outBuf, sizeof(operation->outBuf),
+        &returned, &operation->overlapped);
+    bool completed = started != FALSE;
+    if (!completed && GetLastError() == ERROR_IO_PENDING) {
+        const DWORD waitResult = WaitForSingleObject(operation->overlapped.hEvent, 750);
+        if (waitResult == WAIT_OBJECT_0) {
+            completed = GetOverlappedResult(
+                g_hAsusAtkAcpi, &operation->overlapped, &returned, FALSE) != FALSE;
+        } else {
+            const HANDLE stalledHandle = g_hAsusAtkAcpi;
+            CancelIoEx(stalledHandle, &operation->overlapped);
+            const DWORD cancelWait = WaitForSingleObject(
+                operation->overlapped.hEvent, 250);
+            g_hAsusAtkAcpi = INVALID_HANDLE_VALUE;
+            g_asusAtkIoQuarantined.store(true, std::memory_order_release);
+            LogLine("ASUS ATKACPI timed out and was quarantined: device=0x%08lX wait=%lu",
+                    (unsigned long)deviceId, (unsigned long)waitResult);
+            if (cancelWait == WAIT_OBJECT_0) {
+                CloseHandle(operation->overlapped.hEvent);
+                delete operation;
+                CloseHandle(stalledHandle);
+            }
+            // If the driver ignores cancellation, retain the operation buffers
+            // until process exit so the kernel never references freed memory.
+            return false;
+        }
+    }
+
+    if (!completed || returned < 4) {
+        CloseHandle(operation->overlapped.hEvent);
+        delete operation;
         CloseHandle(g_hAsusAtkAcpi);
         g_hAsusAtkAcpi = INVALID_HANDLE_VALUE;
         return false;
     }
 
-    const DWORD first = ReadLe32(outBuf);
+    const DWORD first = ReadLe32(operation->outBuf);
+    CloseHandle(operation->overlapped.hEvent);
+    delete operation;
     *firstDwordOut = first;
     *adjustedStatusOut = static_cast<DWORD>(static_cast<int>(first) - static_cast<int>(ASUS_WMI_DSTS_PRESENCE_BIT));
     return true;
@@ -3254,7 +3451,7 @@ static bool InitAsusWMI()
 
     hr = g_pAsusWmiLocator->ConnectServer(
         _bstr_t(L"ROOT\\WMI"), nullptr, nullptr, nullptr,
-        0, nullptr, nullptr, &g_pAsusWmiServices);
+        WBEM_FLAG_CONNECT_USE_MAX_WAIT, nullptr, nullptr, &g_pAsusWmiServices);
     if (FAILED(hr)) {
         g_pAsusWmiLocator->Release();
         g_pAsusWmiLocator = nullptr;
@@ -3278,6 +3475,10 @@ static bool InitAsusWMI()
 
 static bool QueryAsusWmiDeviceStatus(DWORD deviceId, DWORD* statusOut)
 {
+    if (GetTickCount64() <
+        g_asusWmiCooldownUntil.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (!statusOut || !InitAsusWMI())
         return false;
     *statusOut = 0;
@@ -3311,6 +3512,7 @@ static bool QueryAsusWmiDeviceStatus(DWORD deviceId, DWORD* statusOut)
     IWbemClassObject* pInDef = nullptr;
     IWbemClassObject* pInInst = nullptr;
     IWbemClassObject* pOut = nullptr;
+    IWbemCallResult* callResult = nullptr;
 
     hr = g_pAsusWmiServices->GetObject(_bstr_t(L"AsusAtkWmi_WMNB"), 0, nullptr, &pClass, nullptr);
     if (SUCCEEDED(hr) && pClass)
@@ -3325,8 +3527,21 @@ static bool QueryAsusWmiDeviceStatus(DWORD deviceId, DWORD* statusOut)
         hr = pInInst->Put(L"Device_ID", 0, &vtDev, 0);
         VariantClear(&vtDev);
     }
-    if (SUCCEEDED(hr) && pInInst)
-        hr = g_pAsusWmiServices->ExecMethod(vtPath.bstrVal, _bstr_t(L"DSTS"), 0, nullptr, pInInst, &pOut, nullptr);
+    if (SUCCEEDED(hr) && pInInst) {
+        hr = g_pAsusWmiServices->ExecMethod(
+            vtPath.bstrVal, _bstr_t(L"DSTS"),
+            WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, pInInst,
+            nullptr, &callResult);
+    }
+    if (SUCCEEDED(hr) && callResult) {
+        hr = callResult->GetResultObject(750, &pOut);
+        if (hr == WBEM_S_TIMEDOUT) {
+            g_asusWmiCooldownUntil.store(
+                GetTickCount64() + 30000, std::memory_order_release);
+            LogLine("ASUS WMI DSTS timed out and entered cooldown: device=0x%08lX",
+                    (unsigned long)deviceId);
+        }
+    }
 
     bool ok = false;
     if (SUCCEEDED(hr) && pOut) {
@@ -3346,6 +3561,7 @@ static bool QueryAsusWmiDeviceStatus(DWORD deviceId, DWORD* statusOut)
     }
 
     if (pOut) pOut->Release();
+    if (callResult) callResult->Release();
     if (pInInst) pInInst->Release();
     if (pInDef) pInDef->Release();
     if (pClass) pClass->Release();
@@ -6585,7 +6801,7 @@ static bool CopyDiagnosticSummaryToClipboard()
         g_asyncLhwmStatsSampleTick.load(std::memory_order_acquire);
     const unsigned long long sampleAge = sampleTick > 0
         ? GetTickCount64() - sampleTick : 0;
-    const float fps = g_gameFps.load(std::memory_order_relaxed);
+    const float fps = GetFreshGameFps();
     const float autoFps = g_autoGameFps.load(std::memory_order_relaxed);
     const DWORD targetPid = g_targetPid.load(std::memory_order_relaxed);
 
@@ -6634,6 +6850,18 @@ static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float
     FeatureContext ctx;
     ctx.fps = fps;
     ctx.frametimeMs = fps > 0.0f ? 1000.0f / fps : 0.0f;
+    ctx.frameTimeStatsProcessId =
+        g_frameTimeStatsProcessId.load(std::memory_order_acquire);
+    ctx.frameTimeSampleCount =
+        g_frameTimeSampleCount.load(std::memory_order_relaxed);
+    ctx.frameTimeOnePercentLowFps =
+        g_frameTimeOnePercentLowFps.load(std::memory_order_relaxed);
+    ctx.hasFrameTimeOnePercentLowFps =
+        ctx.frameTimeStatsProcessId != 0 &&
+        ctx.frameTimeStatsProcessId == g_targetPid.load(std::memory_order_relaxed) &&
+        ctx.frameTimeSampleCount >= 30 &&
+        std::isfinite(ctx.frameTimeOnePercentLowFps) &&
+        ctx.frameTimeOnePercentLowFps > 0.0f;
 
     ctx.cpuUsage = cpuUsage;
     ctx.cpuTempC = g_cpuTemp;
@@ -6932,12 +7160,98 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
     DWORD target = g_targetPid.load(std::memory_order_relaxed);
     if (target == 0 || pid != target) return;
 
-    // Simple 1-second accumulator (all on the ETW thread — no lock needed)
+    // One-second FPS accumulator and bounded frame-time histograms. All state
+    // below is owned by the ETW consumer thread.
     static DWORD s_lastPid   = 0;
     static double s_startTs  = 0;
     static int   s_dxgiCount = 0;      // Count of DXGI events (DirectX 10/11/12)
     static int   s_d3d9Count = 0;      // Count of D3D9 events
     static int   s_dxgKrnlCount = 0;   // Count of DxgKrnl-only events (Vulkan/OpenGL)
+    static constexpr double kMaxEtwWindowSeconds = 2.5;
+    static constexpr double kFrameTimeBinWidthMs = 0.5;
+    static constexpr size_t kFrameTimeBinCount = 2001;
+    struct FrameTimeStats {
+        double lastTimestamp = 0.0;
+        std::array<unsigned int, kFrameTimeBinCount> counts = {};
+        std::array<double, kFrameTimeBinCount> sumsMs = {};
+        unsigned long long totalSamples = 0;
+    };
+    static FrameTimeStats s_dxgiFrameTimes;
+    static FrameTimeStats s_d3d9FrameTimes;
+    static FrameTimeStats s_dxgKrnlFrameTimes;
+    static unsigned long long s_seenResetGeneration = 0;
+
+    const auto resetFrameTimes = [](FrameTimeStats& stats) {
+        stats = FrameTimeStats{};
+    };
+    const auto recordFrameTime = [ts](FrameTimeStats& stats) {
+        if (stats.lastTimestamp > 0.0) {
+            const double elapsedMs = (ts - stats.lastTimestamp) * 1000.0;
+            if (elapsedMs > 0.0 && elapsedMs <= 1000.0) {
+                const size_t bin = (std::min)(
+                    kFrameTimeBinCount - 1,
+                    static_cast<size_t>(elapsedMs / kFrameTimeBinWidthMs));
+                ++stats.counts[bin];
+                stats.sumsMs[bin] += elapsedMs;
+                ++stats.totalSamples;
+            }
+        }
+        stats.lastTimestamp = ts;
+    };
+    const auto publishOnePercentLow = [pid](const FrameTimeStats& stats) {
+        if (stats.totalSamples < 30) {
+            g_frameTimeOnePercentLowFps.store(0.0f, std::memory_order_relaxed);
+            g_frameTimeSampleCount.store(stats.totalSamples,
+                                         std::memory_order_relaxed);
+            g_frameTimeStatsProcessId.store(pid, std::memory_order_release);
+            return;
+        }
+        unsigned long long remaining = (std::max)(
+            1ULL, static_cast<unsigned long long>(
+                      std::ceil(static_cast<double>(stats.totalSamples) * 0.01)));
+        const unsigned long long requested = remaining;
+        double slowFrameTimeSumMs = 0.0;
+        for (size_t reverse = kFrameTimeBinCount;
+             reverse > 0 && remaining > 0; --reverse) {
+            const size_t index = reverse - 1;
+            const unsigned int count = stats.counts[index];
+            if (count == 0)
+                continue;
+            const unsigned long long take = (std::min)(
+                remaining, static_cast<unsigned long long>(count));
+            slowFrameTimeSumMs += stats.sumsMs[index] *
+                static_cast<double>(take) / static_cast<double>(count);
+            remaining -= take;
+        }
+        const double averageSlowFrameTimeMs =
+            slowFrameTimeSumMs / static_cast<double>(requested);
+        const float lowFps = averageSlowFrameTimeMs > 0.0
+            ? static_cast<float>(1000.0 / averageSlowFrameTimeMs) : 0.0f;
+        g_frameTimeOnePercentLowFps.store(
+            std::isfinite(lowFps) && lowFps > 0.0f ? lowFps : 0.0f,
+            std::memory_order_relaxed);
+        g_frameTimeSampleCount.store(stats.totalSamples,
+                                     std::memory_order_relaxed);
+        g_frameTimeStatsProcessId.store(pid, std::memory_order_release);
+    };
+
+    const unsigned long long resetGeneration =
+        g_frameTimeResetGeneration.load(std::memory_order_acquire);
+    if (resetGeneration != s_seenResetGeneration) {
+        s_seenResetGeneration = resetGeneration;
+        s_lastPid = pid;
+        s_dxgiCount = 0;
+        s_d3d9Count = 0;
+        s_dxgKrnlCount = 0;
+        s_startTs = ts;
+        resetFrameTimes(s_dxgiFrameTimes);
+        resetFrameTimes(s_d3d9FrameTimes);
+        resetFrameTimes(s_dxgKrnlFrameTimes);
+        g_frameTimeOnePercentLowFps.store(0.0f, std::memory_order_relaxed);
+        g_frameTimeSampleCount.store(0, std::memory_order_relaxed);
+        g_frameTimeStatsProcessId.store(pid, std::memory_order_release);
+        return;
+    }
 
     if (pid != s_lastPid) { 
         s_lastPid = pid; 
@@ -6945,8 +7259,18 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
         s_d3d9Count = 0;
         s_dxgKrnlCount = 0;
         s_startTs = ts; 
+        resetFrameTimes(s_dxgiFrameTimes);
+        resetFrameTimes(s_d3d9FrameTimes);
+        resetFrameTimes(s_dxgKrnlFrameTimes);
+        g_frameTimeOnePercentLowFps.store(0.0f, std::memory_order_relaxed);
+        g_frameTimeSampleCount.store(0, std::memory_order_relaxed);
+        g_frameTimeStatsProcessId.store(pid, std::memory_order_release);
         return; 
     }
+
+    if (isDxgiEvent) recordFrameTime(s_dxgiFrameTimes);
+    if (isD3D9Event) recordFrameTime(s_d3d9FrameTimes);
+    if (isDxgKrnlOnlyEvent) recordFrameTime(s_dxgKrnlFrameTimes);
 
     // Count events by source
     if (isDxgiEvent) s_dxgiCount++;
@@ -6954,6 +7278,15 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
     if (isDxgKrnlOnlyEvent) s_dxgKrnlCount++;
     
     double elapsed = ts - s_startTs;
+    if (elapsed > kMaxEtwWindowSeconds) {
+        s_dxgiCount = 0;
+        s_d3d9Count = 0;
+        s_dxgKrnlCount = 0;
+        s_startTs = ts;
+        g_gameFps.store(0.0f, std::memory_order_relaxed);
+        g_gameFpsSampleTick.store(0, std::memory_order_release);
+        return;
+    }
     if (elapsed >= 1.0) {
         // Prioritize DXGI/D3D9 (explicit game API calls) over DxgKrnl (kernel-level)
         // This filters out desktop apps like explorer.exe that only show up in DxgKrnl
@@ -6987,10 +7320,18 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
             // If < 20 FPS, treat as desktop app (frameCount stays 0)
         }
         
-        if (frameCount > 0) {
+        if (frameCount >= 2) {
             g_gameFps.store((float)frameCount / (float)elapsed, std::memory_order_relaxed);
+            g_gameFpsSampleTick.store(GetTickCount64(), std::memory_order_release);
+            if (s_d3d9Count > 0)
+                publishOnePercentLow(s_d3d9FrameTimes);
+            else if (s_dxgiCount > 0)
+                publishOnePercentLow(s_dxgiFrameTimes);
+            else
+                publishOnePercentLow(s_dxgKrnlFrameTimes);
         } else {
             g_gameFps.store(0.0f, std::memory_order_relaxed);
+            g_gameFpsSampleTick.store(0, std::memory_order_release);
         }
         
         s_dxgiCount = 0;
@@ -6999,6 +7340,48 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
         s_startTs = ts;
     }
 }
+
+#if defined(FPSOVERLAY_UI_QA)
+static bool RunEtwAccumulatorSelfTest()
+{
+    const double previousFrequency = g_qpcFreq;
+    const DWORD processId = GetCurrentProcessId();
+    g_qpcFreq = 1000.0;
+    g_targetPid.store(processId, std::memory_order_relaxed);
+    g_etwRunning.store(true, std::memory_order_relaxed);
+    ResetGameFpsForTargetChange();
+
+    EVENT_RECORD event = {};
+    event.EventHeader.ProviderId = DXGI_PROVIDER;
+    event.EventHeader.EventDescriptor.Id = 42;
+    event.EventHeader.ProcessId = processId;
+    LONGLONG timestamp = 1000;
+    for (int index = 0; index < 140; ++index) {
+        event.EventHeader.TimeStamp.QuadPart = timestamp;
+        EtwCallback(&event);
+        timestamp += 16;
+    }
+    const float steadyFps = GetFreshGameFps();
+    const float onePercentLow =
+        g_frameTimeOnePercentLowFps.load(std::memory_order_relaxed);
+    const unsigned long long frameSamples =
+        g_frameTimeSampleCount.load(std::memory_order_relaxed);
+
+    timestamp += 30000;
+    event.EventHeader.TimeStamp.QuadPart = timestamp;
+    EtwCallback(&event);
+    const bool staleGapRejected = GetFreshGameFps() == 0.0f;
+    const bool passed = steadyFps >= 55.0f && steadyFps <= 70.0f &&
+                        onePercentLow >= 55.0f && onePercentLow <= 70.0f &&
+                        frameSamples >= 100 && staleGapRejected;
+
+    g_etwRunning.store(false, std::memory_order_relaxed);
+    g_targetPid.store(0, std::memory_order_relaxed);
+    ResetGameFpsForTargetChange();
+    g_qpcFreq = previousFrequency;
+    return passed;
+}
+#endif
 
 static bool StartEtwSession()
 {
@@ -7115,6 +7498,11 @@ static void StopEtwSession()
     g_etwSession = 0;
 
     g_gameFps.store(0.0f);
+    g_gameFpsSampleTick.store(0);
+    g_frameTimeOnePercentLowFps.store(0.0f);
+    g_frameTimeSampleCount.store(0);
+    g_frameTimeStatsProcessId.store(0);
+    g_frameTimeResetGeneration.fetch_add(1, std::memory_order_release);
     g_autoGameFps.store(0.0f);
     g_autoTargetPid.store(0);
 }
@@ -7903,6 +8291,7 @@ static bool RecoverOverlayHostWindow()
 
     LogLine("Overlay host recovery started: staleHwnd=%p", g_hwnd);
     ShutdownBackends();
+    PublishCommandTargetWindow(nullptr);
     g_hwnd = nullptr;
     g_OverlayOwnerWindow = nullptr;
 
@@ -7924,12 +8313,14 @@ static bool RecoverOverlayHostWindow()
         g_OverlayHostRecoveryRetryTick = now + 1000;
         return false;
     }
+    PublishCommandTargetWindow(g_hwnd);
 
     SetLayeredWindowAttributes(g_hwnd, RGB(0, 0, 0), 255, LWA_ALPHA);
     MARGINS margins = { -1 };
     DwmExtendFrameIntoClientArea(g_hwnd, &margins);
     if (!InitBackends()) {
         LogLine("Overlay host recovery failed: DirectX initialization");
+        PublishCommandTargetWindow(nullptr);
         DestroyWindow(g_hwnd);
         g_hwnd = nullptr;
         g_OverlayHostRecoveryRetryTick = now + 1000;
@@ -7959,6 +8350,7 @@ void SwitchToOverlay()
 {
     ReleaseHeaderIconTextures();
     ShutdownBackends();
+    PublishCommandTargetWindow(nullptr);
     DestroyWindow(g_hwnd);
 
     RECT wa = {};
@@ -7986,12 +8378,14 @@ void SwitchToOverlay()
         AddTrayIcon();
         return;
     }
+    PublishCommandTargetWindow(g_hwnd);
 
     SetLayeredWindowAttributes(g_hwnd, RGB(0,0,0), 255, LWA_ALPHA);
     MARGINS m = { -1 }; DwmExtendFrameIntoClientArea(g_hwnd, &m);
 
     if (!InitBackends()) {
         LogLine("SwitchToOverlay failed: backend initialization");
+        PublishCommandTargetWindow(nullptr);
         DestroyWindow(g_hwnd);
         g_hwnd = nullptr;
         g_OverlayHostRecoveryPending = true;
@@ -8013,6 +8407,7 @@ void SwitchToConfig()
     StopEtwSession();
     RemoveTrayIcon();
     ShutdownBackends();
+    PublishCommandTargetWindow(nullptr);
     DestroyWindow(g_hwnd);
 
     const int cfgW = ScalePx(kConfigDlgOuterW);
@@ -8022,12 +8417,16 @@ void SwitchToConfig()
     g_hwnd = CreateWindowEx(0, "FPSOverlay", "FPS Overlay",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
         cx, cy, cfgW, ch, nullptr, nullptr, g_hInstance, nullptr);
+    if (g_hwnd)
+        PublishCommandTargetWindow(g_hwnd);
     ApplyConfigWindowChrome(g_hwnd);
 
     if (!g_hwnd || !InitBackends()) {
         LogLine("SwitchToConfig failed; returning to overlay recovery");
-        if (g_hwnd)
+        if (g_hwnd) {
+            PublishCommandTargetWindow(nullptr);
             DestroyWindow(g_hwnd);
+        }
         g_hwnd = nullptr;
         g_Mode = MODE_OVERLAY;
         g_OverlayHostRecoveryPending = true;
@@ -9236,13 +9635,30 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
 #else
     constexpr wchar_t kInstanceMutexName[] = L"Local\\FPSOverlay.Singleton";
 #endif
+    PSECURITY_DESCRIPTOR mutexDescriptor = BuildSingletonSecurityDescriptor();
+    SECURITY_ATTRIBUTES mutexAttributes = {};
+    mutexAttributes.nLength = sizeof(mutexAttributes);
+    mutexAttributes.lpSecurityDescriptor = mutexDescriptor;
     SetLastError(ERROR_SUCCESS);
-    instanceMutex.handle = CreateMutexW(nullptr, TRUE, kInstanceMutexName);
+    instanceMutex.handle = CreateMutexW(
+        mutexDescriptor ? &mutexAttributes : nullptr, TRUE, kInstanceMutexName);
     const DWORD instanceMutexError = GetLastError();
+    if (mutexDescriptor)
+        LocalFree(mutexDescriptor);
     if (instanceMutex.handle && instanceMutexError == ERROR_ALREADY_EXISTS) {
-        if (HWND existing = FindWindowA("FPSOverlay", nullptr))
+        HWND existing = nullptr;
+        for (int retry = 0; retry < 40 && !existing; ++retry) {
+            existing = FindVerifiedExistingInstanceWindow();
+            if (!existing)
+                Sleep(50);
+        }
+        if (existing) {
             PostMessageW(existing, WM_APP_TRAY_COMMAND, IDM_SETTINGS, 0);
-        return 0;
+            return 0;
+        }
+        CloseHandle(instanceMutex.handle);
+        instanceMutex.handle = nullptr;
+        LogLine("Ignored unverified single-instance object");
     }
     if (!instanceMutex.handle)
         LogLine("Single-instance mutex unavailable: err=%lu",
@@ -9272,8 +9688,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
     if (!IsKnownDesktopProcess("GameGuard.des (nProtect GameGuard Launcher)") ||
         !IsKnownDesktopProcess("ACE-Helper.exe") ||
         !IsKnownDesktopProcess("EasyAntiCheat_EOS.exe") ||
+        !IsKnownDesktopProcess("obs64.exe") ||
         IsKnownDesktopProcess("helldivers2.exe (HELLDIVERS 2)") ||
-        !HasStrongGameIdentity("shadPS4.exe", "C:\\Emulators\\shadPS4.exe")) {
+        !HasStrongGameIdentity("shadPS4.exe", "C:\\Emulators\\shadPS4.exe") ||
+        !RunEtwAccumulatorSelfTest()) {
         std::terminate();
     }
 #endif
@@ -9315,6 +9733,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
         cx, cy, cfgW, ch, nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) return 1;
+    PublishCommandTargetWindow(g_hwnd);
     ApplyConfigWindowChrome(g_hwnd);
     RefreshDpiScale(g_hwnd);
 
@@ -10047,14 +10466,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
 
                 if (proposedPid == 0 && !foregroundBlocksGameTarget &&
                     RecentGameStillUsable(foregroundNow, 120000)) {
-                    const float directFps = g_gameFps.load(std::memory_order_relaxed);
+                    const float directFps = GetFreshGameFps();
                     if (autoPid == g_RecentGamePid || autoFps >= 12.0f || directFps >= 1.0f) {
                         proposedPid = g_RecentGamePid;
                         proposedReason = "recent game target hold";
                     }
                 }
 
-                const float directFps = g_gameFps.load(std::memory_order_relaxed);
+                const float directFps = GetFreshGameFps();
                 if (previousTargetPid != 0 && directFps >= 1.0f)
                     s_lastTargetEvidenceTick = foregroundNow;
 
@@ -10131,7 +10550,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                             foregroundVideoPlaying ? 1 : 0,
                             foreground.videoFullscreen ? 1 : 0,
                             g_DesktopVisibilityReason,
-                            g_gameFps.load(std::memory_order_relaxed),
+                            GetFreshGameFps(),
                             (unsigned long)autoPid,
                             autoFps,
                             (unsigned long)g_RecentGamePid,
@@ -10142,7 +10561,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             
             // ── Reset FPS when target app changes or closes ──
             if (currentPid != 0 && currentPid != g_lastTargetPid) {
-                g_gameFps.store(0.0f, std::memory_order_relaxed);
+                ResetGameFpsForTargetChange();
                 g_lastTargetPid = currentPid;
                 // Update process name
                 GetProcessName(currentPid, g_targetProcessName, sizeof(g_targetProcessName));
@@ -10153,7 +10572,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             if (currentPid == 0 && g_lastTargetPid != 0) {
                 LogLine("Target process cleared: previous pid=%lu",
                         (unsigned long)g_lastTargetPid);
-                g_gameFps.store(0.0f, std::memory_order_relaxed);
+                ResetGameFpsForTargetChange();
                 g_lastTargetPid = 0;
                 g_targetProcessName[0] = '\0';
             }
@@ -10164,7 +10583,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             if (g_lastTargetPid != 0 && aliveNow - s_lastTargetAliveCheck >= 1000) {
                 s_lastTargetAliveCheck = aliveNow;
                 if (!IsProcessAlive(g_lastTargetPid)) {
-                    g_gameFps.store(0.0f, std::memory_order_relaxed);
+                    ResetGameFpsForTargetChange();
                     g_lastTargetPid = 0;
                     g_targetPid.store(0, std::memory_order_relaxed);
                     g_targetProcessName[0] = '\0';
@@ -10313,7 +10732,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             float ramTotal = cachedRamTotal;
 
             // ── Game FPS (from ETW) ──
-            float gameFps = g_gameFps.load(std::memory_order_relaxed);
+            float gameFps = GetFreshGameFps();
             if (gameFps <= 0.0f) {
                 const float autoFps = g_autoGameFps.load(std::memory_order_relaxed);
                 const DWORD autoPid = g_autoTargetPid.load(std::memory_order_relaxed);
@@ -11642,6 +12061,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
     ReleaseHeaderIconTextures();
     ShutdownBackends();
     ImGui::DestroyContext();
+    PublishCommandTargetWindow(nullptr);
     DestroyWindow(g_hwnd);
     UnregisterClass("FPSOverlay", g_hInstance);
     UnregisterClass("FPSOverlayTray", g_hInstance);
@@ -11664,6 +12084,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (g_Mode == MODE_CONFIG) g_Running = false;
         return 0;
     case WM_DESTROY:
+        if (g_commandTargetHwnd.load(std::memory_order_acquire) == hWnd)
+            PublishCommandTargetWindow(nullptr);
         if (hWnd == g_hwnd && g_Mode == MODE_OVERLAY && g_Running)
             g_OverlayHostRecoveryPending = true;
         return 0;
@@ -12014,8 +12436,10 @@ LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 TraceMs(menuCallbackUs, menuVisibleUs),
                 TraceMs(menuVisibleUs, menuReturnUs),
                 cmd);
-            if (cmd != 0 && g_hwnd)
-                PostMessageW(g_hwnd, WM_APP_TRAY_COMMAND, (WPARAM)cmd, 0);
+            const HWND target =
+                g_commandTargetHwnd.load(std::memory_order_acquire);
+            if (cmd != 0 && IsCurrentProcessCommandWindow(target))
+                PostMessageW(target, WM_APP_TRAY_COMMAND, (WPARAM)cmd, 0);
         }
         return 0;
     case WM_INITMENUPOPUP:

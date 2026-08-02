@@ -1,11 +1,11 @@
 # FPSOverlay 接续开发交接
 
-更新时间：2026-08-01
+更新时间：2026-08-02
 
 ## 当前交付状态
 
-- 当前版本：`v1.10.52`
-- 编译时间标识：`20260801-1646`
+- 当前版本：`v1.10.53`
+- 编译时间标识：`20260802-1952`
 - 项目根目录：`C:\Users\ROG\Desktop\FPSOverlay_完整项目`
 - 当前源码：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\源代码`
 - 当前发布程序：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\发布程序`
@@ -35,15 +35,32 @@
   - `overlay_v1.10.50_20260801-1338.exe`
   - `overlay_v1.10.51_20260801-1625.exe`
   - `overlay_v1.10.52_20260801-1646.exe`
+  - `overlay_v1.10.53_20260802-1952.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
   - `FPSOverlay-v1.10.52-windows-x64.zip`
   - `FPSOverlay-v1.10.52-source.zip`
-- v1.10.52 发布程序 SHA256：`5466BD9A28AFA474C3196FFCDA0CDE36F585A422946876A716173023074CF14E`
-- v1.10.52 Windows ZIP SHA256：`0C2503558F61A023067788C3738B71F0DC6C8EA800821B88D40F6150B25F7D59`
-- v1.10.52 源码包已同步到发布目录和当前版本目录，源码包哈希在交付时单独核对。
-- 发布目录根部 `overlay.exe` 将同步为 `v1.10.52`。
-- 最近归档：`旧版本归档\2026-08-01_游戏报告独立窗口修复前_v1.10.51`
+  - `FPSOverlay-v1.10.53-windows-x64.zip`
+  - `FPSOverlay-v1.10.53-source.zip`
+- v1.10.53 发布程序 SHA256：`7DF8E98688E8205D121E7F9073AAE74A02424E10CFCDA11C77C4DFB811D6BED2`。
+- v1.10.53 Windows ZIP SHA256：`AF97AD2DDAAB9C1365925737EEB58BB50AE9A488EA278EB3F2413C76C953E15C`。
+- v1.10.53 源码包同步到发布目录和当前版本目录，源码包哈希在交付时单独核对。
+- 发布目录根部 `overlay.exe` 已同步为 `v1.10.53`。
+- 最近归档：`旧版本归档\2026-08-02_1936_v1.10.52_对抗性审查修复前`
+
+## v1.10.53 对抗性审查稳定性修复
+
+- 保留审查中的 P0 开机任务方案不变；其余问题已在当前源码修复。
+- ETW FPS 使用 2.5 秒新鲜度窗口，长时间没有 Present 后重置而不发布伪低值；1% Low 优先基于 ETW 帧时间有界直方图。
+- OBS 进程进入非游戏排除；视频全屏进程快照移入后台缓存，主循环不再执行 Toolhelp 全进程枚举。
+- ASUS ATKACPI 使用异步 IOCTL、取消和隔离，ASUS WMI DSTS 使用 750ms 半异步等待及 30 秒冷却。
+- 游戏报告 CSV 使用四态保存模型，成功提交前不可打开，队列满会将当前会话标为失败而不是静默丢弃旧任务。
+- 独立报告窗口、托盘命令目标和单实例验证已修复窗口销毁、旧 HWND 投递及互斥量抢占问题。
+- Windows 11 名称按 build number 规范化；manifest 与 `src/version.h` 同步，构建脚本增加一致性检查。
+- QA 合成 ETW 长空档、报告持久化、OBS 分类均通过内置断言；双实例和恶意预占 QA 互斥量测试通过。
+- v1.10.53 Release 与 FPSOVERLAY_UI_QA 均以 `/W4 /permissive- /Zi` 无警告编译通过；Release `FileVersion` 为 `1.10.53.0`，`ProductVersion` 为 `v1.10.53 (2026-08-02 19:52)`。
+- 发布 `overlay.exe` 与版本化 EXE 的 SHA256 均为 `7DF8E98688E8205D121E7F9073AAE74A02424E10CFCDA11C77C4DFB811D6BED2`；Windows ZIP SHA256 为 `AF97AD2DDAAB9C1365925737EEB58BB50AE9A488EA278EB3F2413C76C953E15C`。
+- 未修改 `drawSeg()` 和四种 Overlay 布局的指标顺序或绘制样式；正式 Release 未由 Codex 启动。
 
 ## v1.10.52 游戏结束独立报告窗口
 
