@@ -3150,6 +3150,11 @@ struct GameSessionReportFeature::Impl {
             return;
         }
 
+        if (context.gameProcessExcludedFromSession) {
+            DiscardActive();
+            return;
+        }
+
         if (longGap) {
             ResetCandidate();
             if (activeSession && targetEligible &&
@@ -3270,6 +3275,15 @@ struct GameSessionReportFeature::Impl {
         test.Update(context);
         if (test.candidateSinceTick < kTargetStableMs)
             return false;
+        test.candidateSinceTick -= kTargetStableMs;
+        test.Update(context);
+        if (!test.activeSession || test.activeSession->samples.empty())
+            return false;
+        test.Update(excludedContext);
+        if (test.activeSession || test.candidatePid != 0)
+            return false;
+
+        test.Update(context);
         test.candidateSinceTick -= kTargetStableMs;
         test.Update(context);
         if (!test.activeSession || test.activeSession->samples.empty())

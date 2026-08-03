@@ -37,6 +37,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdarg>
+#include <cctype>
 #include <cstring>
 #include <cmath>
 #include <cstdlib>
@@ -175,6 +176,9 @@ static const char* ETW_SESSION_NAME = "FPSOverlay_ETW";
 #define FREQ_PATH_MAX   260
 #define FREQ_SPARK_LEN  48
 #define POWER_PATH_MAX  512
+#define GAME_EXCLUSION_LIST_MAX 2048
+#define GAME_EXCLUSION_ITEM_MAX 260
+#define GAME_EXCLUSION_MAX_ITEMS 32
 
 struct OverlayConfig {
     bool showFPS  = true;
@@ -228,6 +232,7 @@ struct OverlayConfig {
     bool monitorSnap = true;       // Snap dragged overlay near work-area edges
     bool desktopOnlyMode = false;  // Hide temporarily while a foreground app fills its monitor
     bool videoFullscreenDetectionEnabled = false; // Hide video fullscreen, keep ordinary fullscreen visible
+    char gameRecognitionExcludedApps[GAME_EXCLUSION_LIST_MAX] = "LosslessScaling.exe";
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -918,6 +923,11 @@ static void LoadConfig(OverlayConfig& cfg)
     cfg.desktopOnlyMode  = ReadIniInt("Layout", "desktopOnlyMode", 0) != 0;
     cfg.videoFullscreenDetectionEnabled =
         ReadIniInt("Layout", "videoFullscreenDetection", 0) != 0;
+    if (ReadIniInt("Recognition", "excludedAppsConfigured", 0) != 0) {
+        ReadIniStr("Recognition", "excludedApps",
+                   cfg.gameRecognitionExcludedApps,
+                   sizeof(cfg.gameRecognitionExcludedApps));
+    }
     
     // Hotkeys
     cfg.toggleKey     = ReadIniInt("Hotkeys", "toggleKey", VK_INSERT);
@@ -1120,6 +1130,9 @@ static bool SaveConfig(const OverlayConfig& cfg)
     WriteIniInt("Layout", "desktopOnlyMode", cfg.desktopOnlyMode ? 1 : 0);
     WriteIniInt("Layout", "videoFullscreenDetection",
                 cfg.videoFullscreenDetectionEnabled ? 1 : 0);
+
+    WriteIniInt("Recognition", "excludedAppsConfigured", 1);
+    WriteIniStr("Recognition", "excludedApps", cfg.gameRecognitionExcludedApps);
     
     // Hotkeys
     WriteIniInt("Hotkeys", "toggleKey", cfg.toggleKey);
@@ -1238,6 +1251,7 @@ static bool          g_ForegroundGameConfirmed = false;
 static DWORD         g_RecentGamePid = 0;
 static ULONGLONG     g_RecentGameSeenTick = 0;
 static char          g_RecentGameExe[320] = "";
+static bool          g_DiscardExcludedGameSession = false;
 static bool          g_GameOverlayDisplayActive = false;
 static DWORD         g_GameOverlayDisplayPid = 0;
 static char          g_GameOverlayDisplayReason[96] = "";
@@ -2701,6 +2715,166 @@ static bool ExecutableNameEquals(const char* value, const char* expected)
             (value[expectedLength] == ' ' && value[expectedLength + 1] == '('));
 }
 
+static std::string TrimAsciiCopy(std::string value)
+{
+    const auto isSpace = [](unsigned char c) { return std::isspace(c) != 0; };
+    value.erase(value.begin(), std::find_if(value.begin(), value.end(),
+                                            [&](char c) { return !isSpace(static_cast<unsigned char>(c)); }));
+    value.erase(std::find_if(value.rbegin(), value.rend(),
+                             [&](char c) { return !isSpace(static_cast<unsigned char>(c)); }).base(),
+                value.end());
+    return value;
+}
+
+static std::vector<std::string> GetUserExcludedGameApps()
+{
+    std::vector<std::string> apps;
+    const char* cursor = g_Config.gameRecognitionExcludedApps;
+    while (*cursor && apps.size() < GAME_EXCLUSION_MAX_ITEMS) {
+        const char* separator = strchr(cursor, ';');
+        const size_t length = separator ? static_cast<size_t>(separator - cursor) : strlen(cursor);
+        std::string app = TrimAsciiCopy(std::string(cursor, length));
+        if (!app.empty())
+            apps.push_back(std::move(app));
+        if (!separator)
+            break;
+        cursor = separator + 1;
+    }
+    return apps;
+}
+
+static bool IsUserExcludedGameProcess(const char* exeName)
+{
+    if (!exeName || !exeName[0])
+        return false;
+
+    const char* cursor = g_Config.gameRecognitionExcludedApps;
+    while (*cursor) {
+        while (*cursor == ';' || std::isspace(static_cast<unsigned char>(*cursor)))
+            ++cursor;
+        if (!*cursor)
+            break;
+
+        char item[GAME_EXCLUSION_ITEM_MAX] = {};
+        size_t length = 0;
+        while (*cursor && *cursor != ';') {
+            if (length + 1 < sizeof(item))
+                item[length++] = *cursor;
+            ++cursor;
+        }
+        while (length > 0 && std::isspace(static_cast<unsigned char>(item[length - 1])))
+            item[--length] = '\0';
+        if (item[0] && ExecutableNameEquals(exeName, item))
+            return true;
+    }
+    return false;
+}
+
+static std::string NormalizeExcludedGameAppName(const char* rawValue)
+{
+    std::string value = TrimAsciiCopy(rawValue ? rawValue : "");
+    if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+        value = TrimAsciiCopy(value.substr(1, value.size() - 2));
+
+    const size_t slash = value.find_last_of("\\/");
+    if (slash != std::string::npos)
+        value = value.substr(slash + 1);
+
+    const size_t description = value.find(" (");
+    if (description != std::string::npos && value.back() == ')')
+        value.resize(description);
+    value = TrimAsciiCopy(value);
+
+    if (value.empty() || value.size() >= GAME_EXCLUSION_ITEM_MAX)
+        return {};
+    for (unsigned char c : value) {
+        if (c < 32 || c == ';')
+            return {};
+    }
+    if (value.find('.') == std::string::npos)
+        value += ".exe";
+    if (value.size() >= GAME_EXCLUSION_ITEM_MAX)
+        return {};
+    return value;
+}
+
+static bool StoreUserExcludedGameApps(const std::vector<std::string>& apps)
+{
+    std::string joined;
+    for (const std::string& app : apps) {
+        if (!joined.empty())
+            joined.push_back(';');
+        joined += app;
+    }
+    if (joined.size() >= sizeof(g_Config.gameRecognitionExcludedApps))
+        return false;
+    snprintf(g_Config.gameRecognitionExcludedApps,
+             sizeof(g_Config.gameRecognitionExcludedApps), "%s", joined.c_str());
+    return true;
+}
+
+static bool AddUserExcludedGameApp(const char* rawValue, char* message, size_t messageLength)
+{
+    const std::string normalized = NormalizeExcludedGameAppName(rawValue);
+    if (normalized.empty()) {
+        snprintf(message, messageLength, "请输入有效的 EXE 文件名或完整路径");
+        return false;
+    }
+    if (IsUserExcludedGameProcess(normalized.c_str())) {
+        snprintf(message, messageLength, "%s 已在排除列表中", normalized.c_str());
+        return false;
+    }
+
+    std::vector<std::string> apps = GetUserExcludedGameApps();
+    if (apps.size() >= GAME_EXCLUSION_MAX_ITEMS) {
+        snprintf(message, messageLength, "排除列表最多支持 %d 项", GAME_EXCLUSION_MAX_ITEMS);
+        return false;
+    }
+    apps.push_back(normalized);
+    if (!StoreUserExcludedGameApps(apps)) {
+        snprintf(message, messageLength, "排除列表内容过长，未保存");
+        return false;
+    }
+    snprintf(message, messageLength, "已排除 %s", normalized.c_str());
+    LogLine("Game recognition exclusion added: %s", normalized.c_str());
+    return true;
+}
+
+static bool RemoveUserExcludedGameApp(size_t index, char* message, size_t messageLength)
+{
+    std::vector<std::string> apps = GetUserExcludedGameApps();
+    if (index >= apps.size())
+        return false;
+    const std::string removed = apps[index];
+    apps.erase(apps.begin() + static_cast<std::ptrdiff_t>(index));
+    if (!StoreUserExcludedGameApps(apps))
+        return false;
+    snprintf(message, messageLength, "已移除 %s", removed.c_str());
+    LogLine("Game recognition exclusion removed: %s", removed.c_str());
+    return true;
+}
+
+#if defined(FPSOVERLAY_UI_QA)
+static bool RunGameRecognitionExclusionSelfTest()
+{
+    char saved[GAME_EXCLUSION_LIST_MAX] = {};
+    snprintf(saved, sizeof(saved), "%s", g_Config.gameRecognitionExcludedApps);
+    snprintf(g_Config.gameRecognitionExcludedApps,
+             sizeof(g_Config.gameRecognitionExcludedApps),
+             "LosslessScaling.exe;QaDesktopHelper.exe");
+    const bool passed =
+        IsUserExcludedGameProcess("LosslessScaling.exe (Lossless Scaling)") &&
+        IsUserExcludedGameProcess("qadesktophelper.exe") &&
+        !IsUserExcludedGameProcess("helldivers2.exe") &&
+        NormalizeExcludedGameAppName(
+            "C:\\Program Files\\Lossless Scaling\\LosslessScaling.exe") ==
+            "LosslessScaling.exe";
+    snprintf(g_Config.gameRecognitionExcludedApps,
+             sizeof(g_Config.gameRecognitionExcludedApps), "%s", saved);
+    return passed;
+}
+#endif
+
 static bool IsIgnoredForegroundProcess(const char* exeName)
 {
     if (!exeName || !exeName[0]) return true;
@@ -2720,6 +2894,8 @@ static bool IsIgnoredForegroundProcess(const char* exeName)
 static bool IsKnownDesktopProcess(const char* exeName)
 {
     if (!exeName || !exeName[0]) return false;
+    if (IsUserExcludedGameProcess(exeName))
+        return true;
     const std::string loweredExe = LowerAscii(exeName);
     if (loweredExe.rfind("overlay_uiqa_v", 0) == 0 ||
         loweredExe.rfind("overlay_v", 0) == 0 ||
@@ -2859,7 +3035,7 @@ static bool IsStrongGameProcess(DWORD pid, char* exeOut = nullptr, size_t exeOut
 
 static void RememberRecentGame(DWORD pid, const char* exeName)
 {
-    if (pid == 0)
+    if (pid == 0 || IsUserExcludedGameProcess(exeName))
         return;
     g_RecentGamePid = pid;
     g_RecentGameSeenTick = GetTickCount64();
@@ -2903,7 +3079,8 @@ static bool RecentGameStillUsable(ULONGLONG now, ULONGLONG keepMs)
         return false;
     if (now - g_RecentGameSeenTick > keepMs)
         return false;
-    if (!IsProcessAlive(g_RecentGamePid)) {
+    if (IsUserExcludedGameProcess(g_RecentGameExe) ||
+        !IsProcessAlive(g_RecentGamePid)) {
         g_RecentGamePid = 0;
         g_RecentGameSeenTick = 0;
         g_RecentGameExe[0] = '\0';
@@ -6937,10 +7114,12 @@ static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float
     snprintf(ctx.cpuName, sizeof(ctx.cpuName), "%s", g_cpuName);
     ctx.gameProcessId = g_targetPid.load(std::memory_order_relaxed);
     ctx.gameProcessExcludedFromSession =
+        g_DiscardExcludedGameSession ||
         ctx.gameProcessId == GetCurrentProcessId() ||
         (g_targetProcessName[0] &&
          (IsIgnoredForegroundProcess(g_targetProcessName) ||
           IsKnownDesktopProcess(g_targetProcessName)));
+    g_DiscardExcludedGameSession = false;
     ctx.isInGame = g_ForegroundGameConfirmed;
 
     SYSTEM_POWER_STATUS power = {};
@@ -9206,6 +9385,82 @@ static void DrawSettingsOverlay(bool& changed)
         }
         ImGui::EndTable();
     }
+
+    if (SettingsUi::BeginCard(
+            "##game_recognition_exclusions", "游戏识别排除应用",
+            "按 EXE 文件名匹配，可随时添加或移除")) {
+        SettingsUi::MutedWrapped(
+            "列表中的应用不会被当作游戏，也不会成为 FPS 目标或生成游戏报告。"
+            "适合排除补帧工具、桌面渲染工具和被误识别的普通应用。");
+
+        static char appInput[GAME_EXCLUSION_ITEM_MAX] = {};
+        static char actionMessage[320] = {};
+        const float addWidth = ImGui::CalcTextSize("添加").x +
+                               ImGui::GetStyle().FramePadding.x * 2.0f;
+        ImGui::SetNextItemWidth((std::max)(
+            160.0f * g_dpiScale,
+            ImGui::GetContentRegionAvail().x - addWidth -
+                ImGui::GetStyle().ItemSpacing.x));
+        const bool submit = ImGui::InputTextWithHint(
+            "##excluded_app_input", "例如：LosslessScaling.exe 或完整路径",
+            appInput, sizeof(appInput), ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        if (ImGui::Button("添加") || submit) {
+            if (AddUserExcludedGameApp(appInput, actionMessage,
+                                       sizeof(actionMessage))) {
+                appInput[0] = '\0';
+                changed = true;
+            }
+        }
+
+        const char* detectedTarget = g_targetProcessName[0]
+            ? g_targetProcessName
+            : (g_RecentGameExe[0] ? g_RecentGameExe : nullptr);
+        if (detectedTarget)
+            SettingsUi::MutedWrapped("当前 / 最近识别目标：%s", detectedTarget);
+        ImGui::BeginDisabled(detectedTarget == nullptr);
+        if (ImGui::Button("添加当前 / 最近识别目标", ImVec2(-1.0f, 0.0f))) {
+            if (AddUserExcludedGameApp(detectedTarget, actionMessage,
+                                       sizeof(actionMessage))) {
+                changed = true;
+            }
+        }
+        ImGui::EndDisabled();
+
+        const std::vector<std::string> apps = GetUserExcludedGameApps();
+        ImGui::Separator();
+        if (apps.empty()) {
+            SettingsUi::Muted("当前没有排除应用");
+        } else if (ImGui::BeginTable(
+                       "##game_exclusion_list", 2,
+                       ImGuiTableFlags_SizingStretchProp |
+                           ImGuiTableFlags_RowBg)) {
+            ImGui::TableSetupColumn("应用", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("操作", ImGuiTableColumnFlags_WidthFixed,
+                                    72.0f * g_dpiScale);
+            for (size_t i = 0; i < apps.size(); ++i) {
+                ImGui::PushID(static_cast<int>(i));
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(apps[i].c_str());
+                ImGui::TableSetColumnIndex(1);
+                if (ImGui::SmallButton("移除")) {
+                    if (RemoveUserExcludedGameApp(i, actionMessage,
+                                                  sizeof(actionMessage))) {
+                        changed = true;
+                    }
+                    ImGui::PopID();
+                    break;
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+        if (actionMessage[0])
+            SettingsUi::MutedWrapped("%s", actionMessage);
+    }
+    SettingsUi::EndCard();
 }
 
 static void DrawSettingsControl(bool& changed)
@@ -9685,7 +9940,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             g_Config.startWithWindows ? 1 : 0,
             g_Config.layoutStyle, g_Config.overlayScale);
 #if defined(FPSOVERLAY_UI_QA)
-    if (!IsKnownDesktopProcess("GameGuard.des (nProtect GameGuard Launcher)") ||
+    if (!RunGameRecognitionExclusionSelfTest() ||
+        !IsKnownDesktopProcess("GameGuard.des (nProtect GameGuard Launcher)") ||
         !IsKnownDesktopProcess("ACE-Helper.exe") ||
         !IsKnownDesktopProcess("EasyAntiCheat_EOS.exe") ||
         !IsKnownDesktopProcess("obs64.exe") ||
@@ -10477,7 +10733,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 if (previousTargetPid != 0 && directFps >= 1.0f)
                     s_lastTargetEvidenceTick = foregroundNow;
 
-                if (foregroundBlocksGameTarget) {
+                const bool previousTargetExcluded =
+                    previousTargetPid != 0 &&
+                    IsUserExcludedGameProcess(g_targetProcessName);
+                if (previousTargetExcluded) {
+                    currentPid = 0;
+                    proposedPid = 0;
+                    g_DiscardExcludedGameSession = true;
+                    s_pendingTargetPid = 0;
+                    s_pendingTargetSince = 0;
+                    s_lastTargetEvidenceTick = 0;
+                    if (g_RecentGamePid == previousTargetPid) {
+                        g_RecentGamePid = 0;
+                        g_RecentGameSeenTick = 0;
+                        g_RecentGameExe[0] = '\0';
+                    }
+                } else if (foregroundBlocksGameTarget) {
                     currentPid = 0;
                     s_pendingTargetPid = 0;
                     s_pendingTargetSince = 0;

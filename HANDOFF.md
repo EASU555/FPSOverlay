@@ -4,8 +4,8 @@
 
 ## 当前交付状态
 
-- 当前版本：`v1.10.55`
-- 编译时间标识：`20260803-2222`
+- 当前版本：`v1.10.56`
+- 编译时间标识：`20260803-2336`
 - 项目根目录：`C:\Users\ROG\Desktop\FPSOverlay_完整项目`
 - 当前源码：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\源代码`
 - 当前发布程序：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\发布程序`
@@ -38,6 +38,7 @@
   - `overlay_v1.10.53_20260802-1952.exe`
   - `overlay_v1.10.54_20260802-2029.exe`
   - `overlay_v1.10.55_20260803-2222.exe`
+  - `overlay_v1.10.56_20260803-2336.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
   - `FPSOverlay-v1.10.52-windows-x64.zip`
@@ -48,8 +49,20 @@
   - `FPSOverlay-v1.10.54-source.zip`
   - `FPSOverlay-v1.10.55-windows-x64.zip`
   - `FPSOverlay-v1.10.55-source.zip`
-- 发布目录根部 `overlay.exe` 已同步为 `v1.10.55`。
-- 最近归档：`旧版本归档\2026-08-03_2222_v1.10.54_报告温度说明与汉化修复前`
+  - `FPSOverlay-v1.10.56-windows-x64.zip`
+  - `FPSOverlay-v1.10.56-source.zip`
+- 发布目录根部 `overlay.exe` 已同步为 `v1.10.56`。
+- 最近归档：`旧版本归档\2026-08-03_2336_v1.10.55_游戏识别排除列表前`
+
+## v1.10.56 游戏识别排除应用
+
+- 最新五份误识别历史均来自 Lossless Scaling：进程为 `LosslessScaling.exe`，游戏名为 `Lossless Scaling`。日志确认它位于 Steam 游戏目录并持续提交画面，因此被原强游戏路径规则锁定。
+- “游戏内监控”页新增“游戏识别排除应用”，支持输入 EXE 文件名或完整路径、添加当前/最近识别目标以及逐项移除；最多保存 32 项。
+- 旧配置首次升级时默认排除 `LosslessScaling.exe`；用户主动清空列表后保持为空，不会被下次启动重新添加。
+- 排除项同时阻止前台强游戏识别、ETW 兜底目标、最近游戏目标保留和游戏报告会话；正在被误识别的目标会在下一次识别轮询中清除。
+- 配置写入 `[Recognition] excludedApps`，只按不区分大小写的 EXE 文件名匹配，不扫描程序目录，不增加硬件查询或渲染路径开销。
+- v1.10.56 Release 与 `FPSOVERLAY_UI_QA` 均以 `/W4 /permissive- /Zi` 无警告编译通过；QA 启动自检通过并保持响应，正式 Release 未由 Codex 启动。
+- 未修改 `drawSeg()`、游戏加加、Steam、垂直或水平 Overlay 的指标顺序和绘制样式。
 
 ## v1.10.55 报告温度说明与汉化修复
 
