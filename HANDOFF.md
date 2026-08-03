@@ -1,11 +1,11 @@
 # FPSOverlay 接续开发交接
 
-更新时间：2026-08-02
+更新时间：2026-08-03
 
 ## 当前交付状态
 
-- 当前版本：`v1.10.54`
-- 编译时间标识：`20260802-2029`
+- 当前版本：`v1.10.55`
+- 编译时间标识：`20260803-2222`
 - 项目根目录：`C:\Users\ROG\Desktop\FPSOverlay_完整项目`
 - 当前源码：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\源代码`
 - 当前发布程序：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\发布程序`
@@ -37,6 +37,7 @@
   - `overlay_v1.10.52_20260801-1646.exe`
   - `overlay_v1.10.53_20260802-1952.exe`
   - `overlay_v1.10.54_20260802-2029.exe`
+  - `overlay_v1.10.55_20260803-2222.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
   - `FPSOverlay-v1.10.52-windows-x64.zip`
@@ -45,16 +46,21 @@
   - `FPSOverlay-v1.10.53-source.zip`
   - `FPSOverlay-v1.10.54-windows-x64.zip`
   - `FPSOverlay-v1.10.54-source.zip`
-- v1.10.54 发布程序 SHA256：`A6C4B2ABBC93A7C282BB35720E4D3EB5D827E3133886AB038DA3FB13102DDAC7`。
-- v1.10.54 Windows ZIP SHA256：`214057C86E23A0F11052DE377B28BDC76A73BB0CF69C9C51397C48243AB27CA8`。
-- v1.10.54 源码包已同步到发布目录和当前版本目录，最终哈希在交付摘要中记录。
-- 发布目录根部 `overlay.exe` 已同步为 `v1.10.54`。
-- v1.10.53 发布程序 SHA256：`7DF8E98688E8205D121E7F9073AAE74A02424E10CFCDA11C77C4DFB811D6BED2`。
-- v1.10.53 Windows ZIP SHA256：`AF97AD2DDAAB9C1365925737EEB58BB50AE9A488EA278EB3F2413C76C953E15C`。
-- v1.10.53 源码包同步到发布目录和当前版本目录，源码包哈希在交付时单独核对。
-- 发布目录根部 `overlay.exe` 已同步为 `v1.10.53`。
-- 最近归档：`旧版本归档\2026-08-02_2011_v1.10.53_游戏总结窗口美化前`
+  - `FPSOverlay-v1.10.55-windows-x64.zip`
+  - `FPSOverlay-v1.10.55-source.zip`
+- 发布目录根部 `overlay.exe` 已同步为 `v1.10.55`。
+- 最近归档：`旧版本归档\2026-08-03_2222_v1.10.54_报告温度说明与汉化修复前`
 
+## v1.10.55 报告温度说明与汉化修复
+
+- 核对实测 `20260803-215713_Client-Win64-Shipping.exe.csv`：CPU 温度共 822 个有效样本，平均 `86.84°C`、最高 `101.00°C`；峰值时 CPU 封装功耗为 `88.47W`，不是单位换算或报告小数点错误。
+- 传感器诊断确认本机 CPU 温度路径为 `/intelcpu/0/temperature/26`，对应 LibreHardwareMonitor 的 `CPU Package`。
+- 会话名称不再直接采用任意前台窗口标题，而是在会话稳定后只读取游戏 PID 自己的可见顶层窗口；系统托盘、开始菜单、搜索和通知中心不会污染游戏名称。
+- 已保存 CSV 若包含“系统托盘溢出窗口”等已知 Shell 标题，历史列表和独立报告加载时自动回退为游戏进程名，不改写用户原始记录。
+- 独立报告顶部改为“游戏会话性能报告”，曲线标题改为“本局帧率趋势”；CPU/GPU 温度卡片以平均温度作为主数值，最高温度移到下方说明。CPU 峰值达到 `95°C` 显示“高温”，达到 `100°C` 显示“接近温限”。
+- QA 使用真实 `101°C` 历史报告完成 175% DPI 视觉回归，五张摘要卡、完整曲线、右侧信息和底部按钮均无遮挡；QA 通过主窗口 `WM_CLOSE` 正常退出。
+- v1.10.55 Release 与 `FPSOVERLAY_UI_QA` 均以 `/W4 /permissive- /Zi` 无警告编译通过；正式 Release 未由 Codex 启动。
+- 未修改 `drawSeg()`、游戏加加、Steam、垂直或水平 Overlay 的指标顺序和绘制样式。
 ## v1.10.54 游戏结束独立总结窗口美化
 
 - 独立报告窗口改为固定页头、FPS 主摘要、四项关键指标带、FPS 趋势主图和右侧数据质量栏，信息层级更接近专业游戏性能报告。

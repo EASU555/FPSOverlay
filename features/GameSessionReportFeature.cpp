@@ -358,6 +358,36 @@ std::string FindWindowTitle(DWORD processId)
     return WideToUtf8(search.title);
 }
 
+bool IsKnownSystemWindowTitle(const std::string& title)
+{
+    static constexpr std::array<const char*, 12> titles = {{
+        "系统托盘溢出窗口。",
+        "系统托盘溢出窗口",
+        "System Tray Overflow Window.",
+        "System Tray Overflow Window",
+        "任务切换",
+        "Task Switching",
+        "开始",
+        "Start",
+        "搜索",
+        "Search",
+        "通知中心",
+        "Notification Center",
+    }};
+    return std::any_of(titles.begin(), titles.end(),
+                       [&title](const char* knownTitle) {
+                           return title == knownTitle;
+                       });
+}
+
+std::string NormalizeGameDisplayName(const std::string& title,
+                                     const std::string& processName)
+{
+    if (!title.empty() && !IsKnownSystemWindowTitle(title))
+        return title;
+    return processName.empty() ? "unknown.exe" : processName;
+}
+
 std::string QueryProcessFilename(DWORD processId)
 {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
@@ -1170,6 +1200,7 @@ bool ReadHistoryEntry(const std::filesystem::path& path,
         else if (inStatistics && fields[0] == "FPS")
             entry.averageFps = fields[1];
     }
+    entry.gameName = NormalizeGameDisplayName(entry.gameName, entry.processName);
     return true;
 }
 
@@ -1442,8 +1473,8 @@ std::shared_ptr<SessionData> LoadSessionCsv(const std::filesystem::path& path,
     }
     if (session->processName.empty())
         session->processName = WideToUtf8(path.stem().wstring());
-    if (session->gameName.empty())
-        session->gameName = session->processName;
+    session->gameName = NormalizeGameDisplayName(session->gameName,
+                                                 session->processName);
     if (session->durationSeconds <= 0.0)
         session->durationSeconds = session->samples.back().elapsedSeconds;
     if (session->totalSampleCount == 0)
@@ -1914,6 +1945,18 @@ private:
         return RGB(68, 207, 159);
     }
 
+    static std::string CpuTemperaturePeakDetail(const MetricStatistics& stats)
+    {
+        std::string detail = "最高 " + StatText(stats, true, " °C");
+        if (stats.validSamples == 0)
+            return detail;
+        if (stats.maximum >= 100.0)
+            return detail + " · 接近温限";
+        if (stats.maximum >= 95.0)
+            return detail + " · 高温";
+        return detail;
+    }
+
     static void DrawButton(HDC dc, const RECT& rect, const std::string& label,
                            UINT dpi, bool hovered, bool enabled, bool primary)
     {
@@ -2052,7 +2095,7 @@ private:
         DrawCard(dc, rect, RGB(20, 27, 39), RGB(52, 67, 88), dpi, 7);
         RECT title = {rect.left + Scale(16, dpi), rect.top + Scale(10, dpi),
                       rect.right - Scale(14, dpi), rect.top + Scale(34, dpi)};
-        DrawTextUtf8(dc, "FPS 会话趋势", title, dpi, 11, RGB(225, 234, 249), true,
+        DrawTextUtf8(dc, "本局帧率趋势", title, dpi, 11, RGB(225, 234, 249), true,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         const MetricStatistics& stats = Stats(*session_, MetricId::Fps);
         if (stats.validSamples == 0) {
@@ -2159,7 +2202,7 @@ private:
         RECT headerAccent = {0, header.bottom - Scale(2, dpi), width, header.bottom};
         FillColor(dc, headerAccent, RGB(39, 140, 184));
         RECT eyebrow = {margin, Scale(10, dpi), width - margin, Scale(28, dpi)};
-        DrawTextUtf8(dc, "GAME SESSION REPORT", eyebrow, dpi, 8,
+        DrawTextUtf8(dc, "游戏会话性能报告", eyebrow, dpi, 8,
                      RGB(68, 190, 237), true,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
@@ -2216,10 +2259,10 @@ private:
         const MetricStatistics& gpuPower = Stats(*session_, MetricId::GpuPower);
         const MetricStatistics& systemPower = Stats(*session_, MetricId::SystemPower);
         const std::array<std::tuple<std::string, std::string, std::string, COLORREF>, 4> cards = {{
-            {"CPU 最高温度", StatText(cpuTemp, true, " °C"),
-             "平均 " + StatText(cpuTemp, false, " °C"), TemperatureAccent(cpuTemp)},
-            {"GPU 最高温度", StatText(gpuTemp, true, " °C"),
-             "平均 " + StatText(gpuTemp, false, " °C"), TemperatureAccent(gpuTemp)},
+            {"CPU 平均温度", StatText(cpuTemp, false, " °C"),
+             CpuTemperaturePeakDetail(cpuTemp), TemperatureAccent(cpuTemp)},
+            {"GPU 平均温度", StatText(gpuTemp, false, " °C"),
+             "最高 " + StatText(gpuTemp, true, " °C"), TemperatureAccent(gpuTemp)},
             {"GPU 平均功耗", StatText(gpuPower, false, " W"),
              "最高 " + StatText(gpuPower, true, " W"), RGB(236, 169, 77)},
             {"最高整机功耗", StatText(systemPower, true, " W"),
@@ -2592,7 +2635,6 @@ struct GameSessionReportFeature::Impl {
     ULONGLONG candidateSinceTick = 0;
     SYSTEMTIME candidateStartLocal = {};
     std::string candidateProcessName;
-    std::string candidateGameName;
     ULONGLONG lastUpdateTick = 0;
 
     std::unique_ptr<SessionData> activeSession;
@@ -2812,7 +2854,6 @@ struct GameSessionReportFeature::Impl {
         candidateSinceTick = 0;
         candidateStartLocal = {};
         candidateProcessName.clear();
-        candidateGameName.clear();
     }
 
     void StartCandidate(const FeatureContext& context, ULONGLONG now)
@@ -2822,15 +2863,12 @@ struct GameSessionReportFeature::Impl {
         candidateStartLocal = HasTimeValue(context.currentTime)
             ? context.currentTime : CurrentLocalTime();
         candidateProcessName = context.gameProcessName;
-        candidateGameName = context.isInGame ? context.foregroundWindowTitle : "";
     }
 
     void RefreshCandidateIdentity(const FeatureContext& context)
     {
         if (context.gameProcessName[0])
             candidateProcessName = context.gameProcessName;
-        if (context.isInGame && context.foregroundWindowTitle[0])
-            candidateGameName = context.foregroundWindowTitle;
     }
 
     void BeginSession(const FeatureContext& context, ULONGLONG now)
@@ -2840,11 +2878,8 @@ struct GameSessionReportFeature::Impl {
         session->processName = QueryProcessFilename(candidatePid);
         if (session->processName.empty())
             session->processName = candidateProcessName.empty() ? "unknown.exe" : candidateProcessName;
-        session->gameName = candidateGameName;
-        if (session->gameName.empty())
-            session->gameName = FindWindowTitle(candidatePid);
-        if (session->gameName.empty())
-            session->gameName = session->processName;
+        session->gameName = NormalizeGameDisplayName(FindWindowTitle(candidatePid),
+                                                     session->processName);
         session->startLocal = candidateStartLocal;
         session->startTick = candidateSinceTick;
         session->lastTargetTick = now;
@@ -3204,6 +3239,12 @@ struct GameSessionReportFeature::Impl {
 #if defined(FPSOVERLAY_UI_QA)
     bool RunLifecycleSelfTest()
     {
+        if (NormalizeGameDisplayName("系统托盘溢出窗口。", "qa-game.exe") !=
+                "qa-game.exe" ||
+            NormalizeGameDisplayName("QA Game", "qa-game.exe") != "QA Game") {
+            return false;
+        }
+
         Impl test;
         test.saveCsv = false;
         test.autoOpen = false;

@@ -91,6 +91,9 @@ $RECYCLE.BIN/
 # Build output folder
 /build/
 
+# Local UI verification captures
+/screenshots/
+
 # Log files
 *.log
 
