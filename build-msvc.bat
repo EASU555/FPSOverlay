@@ -62,6 +62,7 @@ if %ERRORLEVEL% EQU 0 (
         "features\FeatureRegistry.cpp" ^
         "features\GameSessionReportFeature.cpp" ^
         "features\LaptopPowerFeature.cpp" ^
+        "features\ResolutionScalingFeature.cpp" ^
         "features\VideoFullscreenDetector.cpp" ^
         "libs\imgui\imgui.cpp" ^
         "libs\imgui\imgui_draw.cpp" ^
@@ -76,6 +77,7 @@ if %ERRORLEVEL% EQU 0 (
         "build\obj\Release\FeatureRegistry.obj" ^
         "build\obj\Release\GameSessionReportFeature.obj" ^
         "build\obj\Release\LaptopPowerFeature.obj" ^
+        "build\obj\Release\ResolutionScalingFeature.obj" ^
         "build\obj\Release\VideoFullscreenDetector.obj" ^
         "build\obj\Release\imgui.obj" ^
         "build\obj\Release\imgui_draw.obj" ^

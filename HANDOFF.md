@@ -1,11 +1,11 @@
 # FPSOverlay 接续开发交接
 
-更新时间：2026-08-03
+更新时间：2026-08-04
 
 ## 当前交付状态
 
-- 当前版本：`v1.10.56`
-- 编译时间标识：`20260803-2336`
+- 当前版本：`v1.10.57`
+- 编译时间标识：`20260804-0025`
 - 项目根目录：`C:\Users\ROG\Desktop\FPSOverlay_完整项目`
 - 当前源码：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\源代码`
 - 当前发布程序：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\发布程序`
@@ -39,6 +39,7 @@
   - `overlay_v1.10.54_20260802-2029.exe`
   - `overlay_v1.10.55_20260803-2222.exe`
   - `overlay_v1.10.56_20260803-2336.exe`
+  - `overlay_v1.10.57_20260804-0025.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
   - `FPSOverlay-v1.10.52-windows-x64.zip`
@@ -51,8 +52,21 @@
   - `FPSOverlay-v1.10.55-source.zip`
   - `FPSOverlay-v1.10.56-windows-x64.zip`
   - `FPSOverlay-v1.10.56-source.zip`
-- 发布目录根部 `overlay.exe` 已同步为 `v1.10.56`。
-- 最近归档：`旧版本归档\2026-08-03_2336_v1.10.55_游戏识别排除列表前`
+  - `FPSOverlay-v1.10.57-windows-x64.zip`
+  - `FPSOverlay-v1.10.57-source.zip`
+- 发布目录根部 `overlay.exe` 已同步为 `v1.10.57`。
+- 最近归档：`旧版本归档\2026-08-04_0017_v1.10.56_超分分辨率检测前`
+
+## v1.10.57 超分分辨率检测
+
+- 新增 `ResolutionScalingFeature`，每秒在后台读取真实游戏窗口客户区与 Lossless Scaling 全屏输出所在显示器，形成“超分前窗口估算 → 输出分辨率”对比。
+- `LosslessScaling.exe` 明确只作为实现超分的工具；即使用户将它移出游戏识别排除列表，也不会被本功能当作源游戏。
+- Lossless Scaling 只打开但未开始缩放时显示“等待启动”，未运行、等待游戏、输出已激活但源游戏不可用均有独立状态，不伪造全零数据。
+- “提醒与功耗”页提供总开关和 Overlay 显示开关；默认开启。配置项为 `feature.resolution_scaling` 与 `feature.resolution_scaling.show_overlay`。
+- 游戏加加布局通过既有 Feature 扩展指标槽追加“超分”状态；没有修改 `drawSeg()`、既有指标顺序或绘制样式。其他布局沿用现有 Feature 分隔线和文字样式。
+- 检测不注入游戏，不读取 Lossless Scaling 内部纹理，也不能精确读取游戏内部 DLSS、FSR、XeSS 渲染分辨率；显示值明确标记为窗口级估算。
+- 进程与窗口扫描只在 Feature 后台线程中每秒执行一次，主线程只复制已完成快照；关闭功能后不进行扫描。
+- v1.10.57 Release 与 `FPSOVERLAY_UI_QA` 均以 `/W4 /permissive- /Zi` 无警告编译通过；QA 内置全屏边界自检通过、保持响应并以代码 0 正常退出，正式 Release 未由 Codex 启动。
 
 ## v1.10.56 游戏识别排除应用
 

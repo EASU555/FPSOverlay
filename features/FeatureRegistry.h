@@ -12,6 +12,8 @@ struct FeatureSettings {
     bool gameSessionReportEnabled = true;
     bool gameSessionReportAutoOpen = true;
     bool gameSessionReportSaveCsv = true;
+    bool resolutionScalingEnabled = true;
+    bool resolutionScalingShowOverlay = true;
     bool laptopPowerEnabled = true;
 
     int temperatureThresholdC = 85;

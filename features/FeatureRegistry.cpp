@@ -7,6 +7,7 @@
 #include "imgui.h"
 #include "GameSessionReportFeature.h"
 #include "LaptopPowerFeature.h"
+#include "ResolutionScalingFeature.h"
 #include "SettingsUi.h"
 
 namespace {
@@ -216,6 +217,11 @@ GameSessionReportFeature* AsGameSessionReport(Feature* feature)
     return dynamic_cast<GameSessionReportFeature*>(feature);
 }
 
+ResolutionScalingFeature* AsResolutionScaling(Feature* feature)
+{
+    return dynamic_cast<ResolutionScalingFeature*>(feature);
+}
+
 } // namespace
 
 FeatureRegistry::FeatureRegistry()
@@ -225,6 +231,7 @@ FeatureRegistry::FeatureRegistry()
     features_.push_back(std::make_unique<GameAutoOverlayFeature>());
     features_.push_back(std::make_unique<LaptopPowerFeature>());
     features_.push_back(std::make_unique<GameSessionReportFeature>());
+    features_.push_back(std::make_unique<ResolutionScalingFeature>());
 }
 
 FeatureRegistry::~FeatureRegistry() = default;
@@ -250,6 +257,10 @@ void FeatureRegistry::LoadSettings(const FeatureSettings& settings)
                 f->SetAutoOpen(settings.gameSessionReportAutoOpen);
                 f->SetSaveCsv(settings.gameSessionReportSaveCsv);
             }
+        } else if (std::strcmp(feature->configKey(), "feature.resolution_scaling") == 0) {
+            feature->setEnabled(settings.resolutionScalingEnabled);
+            if (auto* f = AsResolutionScaling(feature.get()))
+                f->SetShowOverlay(settings.resolutionScalingShowOverlay);
         } else if (std::strcmp(feature->configKey(), "feature.laptop_power") == 0) {
             feature->setEnabled(settings.laptopPowerEnabled);
             if (auto* f = AsLaptopPower(feature.get()))
@@ -280,6 +291,10 @@ FeatureSettings FeatureRegistry::GetSettings() const
                 settings.gameSessionReportAutoOpen = f->AutoOpen();
                 settings.gameSessionReportSaveCsv = f->SaveCsv();
             }
+        } else if (std::strcmp(feature->configKey(), "feature.resolution_scaling") == 0) {
+            settings.resolutionScalingEnabled = feature->enabled();
+            if (auto* f = AsResolutionScaling(feature.get()))
+                settings.resolutionScalingShowOverlay = f->ShowOverlay();
         } else if (std::strcmp(feature->configKey(), "feature.laptop_power") == 0) {
             settings.laptopPowerEnabled = feature->enabled();
             if (auto* f = AsLaptopPower(feature.get()))

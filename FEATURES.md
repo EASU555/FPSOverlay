@@ -23,6 +23,10 @@
 - `GameSessionReportFeature`
   - 稳定识别游戏后每秒从 `FeatureContext` 缓存采样，结束后保留最近一局报告并异步保存 CSV。
   - 报告包含 FPS、CPU、GPU、内存、显存、整机功耗、用电量、硬件信息和完整时间轴。
+- `ResolutionScalingFeature`
+  - 每秒在后台检测真实游戏窗口分辨率与 Lossless Scaling 全屏输出分辨率，显示超分前后对比和横纵缩放倍数。
+  - `LosslessScaling.exe` 只作为超分工具识别，不作为源游戏；源分辨率始终来自当前真实游戏 PID 的窗口客户区。
+  - 这是无注入的窗口级估算，不读取 Lossless Scaling 内部纹理，也不冒充游戏内部 DLSS、FSR 或 XeSS 渲染分辨率。
 - `LaptopPowerFeature`
   - 显示插电状态、输入功率、电池充电/放电功率、估算整机功耗、CPU Package Power、GPU Power。
   - 无法读取时显示 `N/A`，不会阻止程序启动。
