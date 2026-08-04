@@ -1261,6 +1261,7 @@ static DWORD         g_RecentGamePid = 0;
 static ULONGLONG     g_RecentGameSeenTick = 0;
 static char          g_RecentGameExe[320] = "";
 static bool          g_DiscardExcludedGameSession = false;
+static DWORD         g_DiscardExcludedGameSessionPid = 0;
 static bool          g_GameOverlayDisplayActive = false;
 static DWORD         g_GameOverlayDisplayPid = 0;
 static char          g_GameOverlayDisplayReason[96] = "";
@@ -7122,6 +7123,11 @@ static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float
     snprintf(ctx.gameProcessName, sizeof(ctx.gameProcessName), "%s", g_targetProcessName);
     snprintf(ctx.cpuName, sizeof(ctx.cpuName), "%s", g_cpuName);
     ctx.gameProcessId = g_targetPid.load(std::memory_order_relaxed);
+    ctx.etwGameProcessId = g_autoTargetPid.load(std::memory_order_relaxed);
+    ctx.etwGameFps = g_autoGameFps.load(std::memory_order_relaxed);
+    ctx.hasEtwGameFps = ctx.etwGameProcessId != 0 &&
+                        std::isfinite(ctx.etwGameFps) && ctx.etwGameFps > 0.0f;
+    ctx.gameSessionProcessIdToDiscard = g_DiscardExcludedGameSessionPid;
     ctx.gameProcessExcludedFromSession =
         g_DiscardExcludedGameSession ||
         ctx.gameProcessId == GetCurrentProcessId() ||
@@ -7129,6 +7135,7 @@ static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float
          (IsIgnoredForegroundProcess(g_targetProcessName) ||
           IsKnownDesktopProcess(g_targetProcessName)));
     g_DiscardExcludedGameSession = false;
+    g_DiscardExcludedGameSessionPid = 0;
     ctx.isInGame = g_ForegroundGameConfirmed;
 
     SYSTEM_POWER_STATUS power = {};
@@ -10749,6 +10756,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                     currentPid = 0;
                     proposedPid = 0;
                     g_DiscardExcludedGameSession = true;
+                    g_DiscardExcludedGameSessionPid = previousTargetPid;
                     s_pendingTargetPid = 0;
                     s_pendingTargetSince = 0;
                     s_lastTargetEvidenceTick = 0;

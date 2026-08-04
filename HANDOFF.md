@@ -4,8 +4,8 @@
 
 ## 当前交付状态
 
-- 当前版本：`v1.10.58`
-- 编译时间标识：`20260804-1602`
+- 当前版本：`v1.10.59`
+- 编译时间标识：`20260804-2028`
 - 项目根目录：`C:\Users\ROG\Desktop\FPSOverlay_完整项目`
 - 当前源码：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\源代码`
 - 当前发布程序：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\发布程序`
@@ -41,6 +41,7 @@
   - `overlay_v1.10.56_20260803-2336.exe`
   - `overlay_v1.10.57_20260804-0025.exe`
   - `overlay_v1.10.58_20260804-1602.exe`
+  - `overlay_v1.10.59_20260804-2028.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
   - `FPSOverlay-v1.10.52-windows-x64.zip`
@@ -57,8 +58,20 @@
   - `FPSOverlay-v1.10.57-source.zip`
   - `FPSOverlay-v1.10.58-windows-x64.zip`
   - `FPSOverlay-v1.10.58-source.zip`
-- 发布目录根部 `overlay.exe` 已同步为 `v1.10.58`。
-- 最近归档：`旧版本归档\2026-08-04_1557_v1.10.57_OBS外部采集分辨率修复前`
+  - `FPSOverlay-v1.10.59-windows-x64.zip`
+  - `FPSOverlay-v1.10.59-source.zip`
+- 发布目录根部 `overlay.exe` 已同步为 `v1.10.59`。
+- 最近归档：`旧版本归档\2026-08-04_2021_v1.10.58_后台切换误结束会话修复前`
+
+## v1.10.59 游戏切到后台误结束会话修复
+
+- 根因是报告模块把前台游戏目标与游戏进程生命周期混为一谈：前台切到 `explorer.exe` 或其他应用后，目标识别可以按现有显示规则清空，但旧代码在目标连续丢失 5 秒后直接结束会话并发出报告打开请求，即使原游戏进程仍在运行。
+- 实测记录 `20260804-194130_Client-Win64-Shipping.exe.csv` 与 `20260804-195030_Client-Win64-Shipping.exe.csv` 属于同一游戏被桌面切换分割；日志同时显示目标清空时原 PID 仍持续产生约 60 FPS 的 ETW Present。
+- 删除“目标丢失 5 秒即结束”的条件。活动会话现在只在原游戏进程确实退出，或另一个合格游戏 PID 稳定至少 2 秒后结束。
+- 切到桌面、启动器、浏览器或游戏识别排除应用时保留活动会话，并继续从现有 FeatureContext 硬件缓存每秒采样；后台 FPS 只接受 PID 与活动会话一致的现有 ETW 缓存。
+- 用户主动把当前误识别目标加入排除列表时仍可通过独立的一次性标记丢弃该错误会话；普通前台排除状态不会误删后台真实游戏会话。
+- 没有修改“仅桌面显示”的显示判定：切到桌面时 Overlay 是否隐藏仍按原设置执行，但记录继续；没有修改 `drawSeg()`、Steam、垂直或水平布局。
+- v1.10.59 Release 与 `FPSOVERLAY_UI_QA` 均以 `/W4 /permissive- /Zi` 无警告编译通过；QA 生命周期、持久化和统计自检通过，窗口保持响应并以代码 0 正常退出，正式 Release 未由 Codex 启动。
 
 ## v1.10.58 OBS 外部采集超分输入
 

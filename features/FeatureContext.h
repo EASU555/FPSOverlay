@@ -55,7 +55,11 @@ struct FeatureContext {
     char cpuName[256] = "";
     char gpuName[256] = "";
     DWORD gameProcessId = 0;
+    DWORD etwGameProcessId = 0;
+    float etwGameFps = 0.0f;
+    bool hasEtwGameFps = false;
     bool gameProcessExcludedFromSession = false;
+    DWORD gameSessionProcessIdToDiscard = 0;
     bool isInGame = false;
     bool isOnAcPower = true;
     bool acOnline = true;

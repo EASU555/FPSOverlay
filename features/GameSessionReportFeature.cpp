@@ -36,7 +36,6 @@
 namespace {
 
 constexpr ULONGLONG kTargetStableMs = 2000;
-constexpr ULONGLONG kTargetMissingGraceMs = 5000;
 constexpr ULONGLONG kLongUpdateGapMs = 10000;
 constexpr ULONGLONG kSampleIntervalMs = 1000;
 constexpr double kAutoOpenDurationSeconds = 30.0;
@@ -110,7 +109,6 @@ struct SessionData {
     ULONGLONG lastTargetTick = 0;
     SYSTEMTIME lastTargetLocal = {};
     ULONGLONG lastSampleTick = 0;
-    ULONGLONG missingSinceTick = 0;
     ULONGLONG lastProcessCheckTick = 0;
     double durationSeconds = 0.0;
     double validSampleDurationSeconds = 0.0;
@@ -3001,6 +2999,23 @@ struct GameSessionReportFeature::Impl {
             activeSession->samples.push_back(std::move(sample));
     }
 
+    void SampleActiveWhileTargetMissing(const FeatureContext& context,
+                                        ULONGLONG now)
+    {
+        if (!activeSession)
+            return;
+        FeatureContext sampleContext = context;
+        sampleContext.fps = 0.0f;
+        sampleContext.frametimeMs = 0.0f;
+        if (context.hasEtwGameFps &&
+            context.etwGameProcessId == activeSession->processId &&
+            IsFinite(context.etwGameFps) && context.etwGameFps > 0.0f) {
+            sampleContext.fps = context.etwGameFps;
+            sampleContext.frametimeMs = 1000.0f / context.etwGameFps;
+        }
+        Sample(sampleContext, now);
+    }
+
     bool EnsureWriterStartedLocked()
     {
         if (writerStarted)
@@ -3150,7 +3165,8 @@ struct GameSessionReportFeature::Impl {
             return;
         }
 
-        if (context.gameProcessExcludedFromSession) {
+        if (activeSession && context.gameSessionProcessIdToDiscard != 0 &&
+            context.gameSessionProcessIdToDiscard == activeSession->processId) {
             DiscardActive();
             return;
         }
@@ -3162,13 +3178,12 @@ struct GameSessionReportFeature::Impl {
                 const ULONGLONG gap = now - activeSession->lastTargetTick;
                 activeSession->pausedMs += gap;
                 activeSession->lastSampleTick = now;
-                activeSession->missingSinceTick = 0;
             }
         }
 
         if (activeSession) {
             if (targetEligible && context.gameProcessId == activeSession->processId) {
-                activeSession->missingSinceTick = 0;
+                ResetCandidate();
                 activeSession->lastTargetTick = now;
                 activeSession->lastTargetLocal = HasTimeValue(context.currentTime)
                     ? context.currentTime : CurrentLocalTime();
@@ -3176,32 +3191,47 @@ struct GameSessionReportFeature::Impl {
                 return;
             }
 
-            if (targetEligible && context.gameProcessId != activeSession->processId) {
-                const ULONGLONG endTick = activeSession->lastTargetTick;
-                const SYSTEMTIME endLocal = activeSession->lastTargetLocal;
-                // A direct game-to-game switch must not replace the in-game overlay
-                // with the completed report page for the previous process.
-                FinalizeActive(endTick, endLocal, false);
-                StartCandidate(context, now);
-                return;
-            }
-
-            if (activeSession->missingSinceTick == 0)
-                activeSession->missingSinceTick = now;
             if (now - activeSession->lastProcessCheckTick >= 1000) {
                 activeSession->lastProcessCheckTick = now;
                 if (ProcessDefinitelyExited(activeSession->processId)) {
-                    const ULONGLONG endTick = activeSession->lastTargetTick;
-                    const SYSTEMTIME endLocal = activeSession->lastTargetLocal;
-                    FinalizeActive(endTick, endLocal, true);
+                    const bool switchingGames =
+                        targetEligible &&
+                        context.gameProcessId != activeSession->processId;
+                    FinalizeActive(now,
+                                   HasTimeValue(context.currentTime)
+                                       ? context.currentTime : CurrentLocalTime(),
+                                   !switchingGames);
+                    if (switchingGames) {
+                        if (candidatePid != context.gameProcessId)
+                            StartCandidate(context, now);
+                        else
+                            RefreshCandidateIdentity(context);
+                    }
                     return;
                 }
             }
-            if (now - activeSession->missingSinceTick >= kTargetMissingGraceMs) {
-                const ULONGLONG endTick = activeSession->lastTargetTick;
-                const SYSTEMTIME endLocal = activeSession->lastTargetLocal;
-                FinalizeActive(endTick, endLocal, true);
+
+            if (targetEligible && context.gameProcessId != activeSession->processId) {
+                if (candidatePid != context.gameProcessId)
+                    StartCandidate(context, now);
+                else
+                    RefreshCandidateIdentity(context);
+                SampleActiveWhileTargetMissing(context, now);
+                if (now - candidateSinceTick >= kTargetStableMs) {
+                    // A direct game-to-game switch must not replace the in-game
+                    // overlay with the previous process report.
+                    FinalizeActive(now,
+                                   HasTimeValue(context.currentTime)
+                                       ? context.currentTime : CurrentLocalTime(),
+                                   false);
+                    BeginSession(context, now);
+                    Sample(context, now);
+                }
+                return;
             }
+
+            ResetCandidate();
+            SampleActiveWhileTargetMissing(context, now);
             return;
         }
 
@@ -3279,6 +3309,7 @@ struct GameSessionReportFeature::Impl {
         test.Update(context);
         if (!test.activeSession || test.activeSession->samples.empty())
             return false;
+        excludedContext.gameSessionProcessIdToDiscard = context.gameProcessId;
         test.Update(excludedContext);
         if (test.activeSession || test.candidatePid != 0)
             return false;
@@ -3304,24 +3335,44 @@ struct GameSessionReportFeature::Impl {
         missingContext.gameProcessId = 0;
         missingContext.isInGame = false;
         missingContext.fps = 0.0f;
+        missingContext.etwGameProcessId = GetCurrentProcessId();
+        missingContext.etwGameFps = 55.0f;
+        missingContext.hasEtwGameFps = true;
+        test.activeSession->lastSampleTick = GetTickCount64() - kSampleIntervalMs;
+        const size_t samplesBeforeBackground = test.activeSession->totalSampleCount;
         test.Update(missingContext);
-        if (!test.activeSession)
+        if (!test.activeSession ||
+            test.activeSession->totalSampleCount <= samplesBeforeBackground ||
+            test.activeSession->samples.empty() ||
+            !test.activeSession->samples.back().fpsValid ||
+            std::abs(test.activeSession->samples.back().fps - 55.0f) > 0.01f) {
             return false;
+        }
+        missingContext.etwGameProcessId = GetCurrentProcessId() + 1;
+        missingContext.etwGameFps = 144.0f;
+        test.activeSession->lastSampleTick = GetTickCount64() - kSampleIntervalMs;
+        test.Update(missingContext);
+        if (!test.activeSession || test.activeSession->samples.empty() ||
+            test.activeSession->samples.back().fpsValid) {
+            return false;
+        }
         test.Update(context);
 
         context.gameProcessId += 1;
         test.Update(context);
-        if (test.activeSession || !test.lastCompletedSession ||
+        if (!test.activeSession || test.lastCompletedSession ||
             test.candidatePid != context.gameProcessId ||
-            test.lastCompletedSession->samples.empty() ||
             test.openRequested.load(std::memory_order_acquire)) {
             return false;
         }
-        const std::shared_ptr<const SessionData> previousReport = test.lastCompletedSession;
         test.candidateSinceTick -= kTargetStableMs;
         test.Update(context);
-        if (!test.activeSession || test.lastCompletedSession != previousReport)
+        if (!test.activeSession || !test.lastCompletedSession ||
+            test.activeSession->processId != context.gameProcessId ||
+            test.lastCompletedSession->samples.empty()) {
             return false;
+        }
+        const std::shared_ptr<const SessionData> previousReport = test.lastCompletedSession;
         test.enabled = false;
         test.Update(context);
         if (test.activeSession || test.lastCompletedSession != previousReport)
@@ -3370,8 +3421,17 @@ struct GameSessionReportFeature::Impl {
         FeatureContext nextGame = context;
         nextGame.gameProcessId += 1;
         gameSwitchTest.Update(nextGame);
-        return gameSwitchTest.lastCompletedSession &&
-               gameSwitchTest.candidatePid == nextGame.gameProcessId &&
+        if (!gameSwitchTest.activeSession || gameSwitchTest.lastCompletedSession ||
+            gameSwitchTest.candidatePid != nextGame.gameProcessId ||
+            gameSwitchTest.openRequested.load(std::memory_order_acquire)) {
+            return false;
+        }
+        gameSwitchTest.candidateSinceTick -= kTargetStableMs;
+        gameSwitchTest.Update(nextGame);
+        return gameSwitchTest.activeSession &&
+               gameSwitchTest.activeSession->processId == nextGame.gameProcessId &&
+               gameSwitchTest.lastCompletedSession &&
+               gameSwitchTest.candidatePid == 0 &&
                !gameSwitchTest.openRequested.load(std::memory_order_acquire);
     }
 
