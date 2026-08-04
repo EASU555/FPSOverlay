@@ -25,6 +25,8 @@
   - 报告包含 FPS、CPU、GPU、内存、显存、整机功耗、用电量、硬件信息和完整时间轴。
 - `ResolutionScalingFeature`
   - 每秒在后台检测真实游戏窗口分辨率与 Lossless Scaling 全屏输出分辨率，显示超分前后对比和横纵缩放倍数。
+  - 没有本机游戏目标且 OBS 正在运行时，可从最新 OBS 日志读取仍存在的 DirectShow 视频采集设备分辨率；用于 Switch 等外部主机采集场景。
+  - OBS 视频采集设备优先于 OBS 画布和推流输出，设置页明确显示输入来源；多个采集设备并存时使用最近更新且未移除的一项。
   - `LosslessScaling.exe` 只作为超分工具识别，不作为源游戏；源分辨率始终来自当前真实游戏 PID 的窗口客户区。
   - 这是无注入的窗口级估算，不读取 Lossless Scaling 内部纹理，也不冒充游戏内部 DLSS、FSR 或 XeSS 渲染分辨率。
 - `LaptopPowerFeature`

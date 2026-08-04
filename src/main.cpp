@@ -971,6 +971,8 @@ static void LoadConfig(OverlayConfig& cfg)
         ReadIniInt("Features", "feature.resolution_scaling", 1) != 0;
     featureSettings.resolutionScalingShowOverlay =
         ReadIniInt("Features", "feature.resolution_scaling.show_overlay", 1) != 0;
+    featureSettings.resolutionScalingObsCaptureFallback =
+        ReadIniInt("Features", "feature.resolution_scaling.obs_capture_fallback", 1) != 0;
     featureSettings.laptopPowerEnabled = ReadIniInt("Features", "feature.laptop_power", 1) != 0;
     featureSettings.temperatureThresholdC = ReadIniInt("Features", "feature.temperature_alert.threshold_c", 85);
     featureSettings.lowFpsThreshold = ReadIniInt("Features", "feature.low_fps_alert.threshold", 45);
@@ -1159,6 +1161,7 @@ static bool SaveConfig(const OverlayConfig& cfg)
     WriteIniInt("Features", "feature.game_session_report.save_csv", featureSettings.gameSessionReportSaveCsv ? 1 : 0);
     WriteIniInt("Features", "feature.resolution_scaling", featureSettings.resolutionScalingEnabled ? 1 : 0);
     WriteIniInt("Features", "feature.resolution_scaling.show_overlay", featureSettings.resolutionScalingShowOverlay ? 1 : 0);
+    WriteIniInt("Features", "feature.resolution_scaling.obs_capture_fallback", featureSettings.resolutionScalingObsCaptureFallback ? 1 : 0);
     WriteIniInt("Features", "feature.game_peak_stats", featureSettings.gameSessionReportEnabled ? 1 : 0);
     WriteIniInt("Features", "feature.laptop_power", featureSettings.laptopPowerEnabled ? 1 : 0);
     WriteIniInt("Features", "feature.temperature_alert.threshold_c", featureSettings.temperatureThresholdC);

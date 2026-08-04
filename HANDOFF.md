@@ -4,8 +4,8 @@
 
 ## 当前交付状态
 
-- 当前版本：`v1.10.57`
-- 编译时间标识：`20260804-0025`
+- 当前版本：`v1.10.58`
+- 编译时间标识：`20260804-1602`
 - 项目根目录：`C:\Users\ROG\Desktop\FPSOverlay_完整项目`
 - 当前源码：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\源代码`
 - 当前发布程序：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\发布程序`
@@ -40,6 +40,7 @@
   - `overlay_v1.10.55_20260803-2222.exe`
   - `overlay_v1.10.56_20260803-2336.exe`
   - `overlay_v1.10.57_20260804-0025.exe`
+  - `overlay_v1.10.58_20260804-1602.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
   - `FPSOverlay-v1.10.52-windows-x64.zip`
@@ -54,8 +55,21 @@
   - `FPSOverlay-v1.10.56-source.zip`
   - `FPSOverlay-v1.10.57-windows-x64.zip`
   - `FPSOverlay-v1.10.57-source.zip`
-- 发布目录根部 `overlay.exe` 已同步为 `v1.10.57`。
-- 最近归档：`旧版本归档\2026-08-04_0017_v1.10.56_超分分辨率检测前`
+  - `FPSOverlay-v1.10.58-windows-x64.zip`
+  - `FPSOverlay-v1.10.58-source.zip`
+- 发布目录根部 `overlay.exe` 已同步为 `v1.10.58`。
+- 最近归档：`旧版本归档\2026-08-04_1557_v1.10.57_OBS外部采集分辨率修复前`
+
+## v1.10.58 OBS 外部采集超分输入
+
+- 修复使用 OBS 采集 Switch 等外部主机时超分输入显示 `N/A`：没有真实游戏 PID 且 OBS 正在运行时，`ResolutionScalingFeature` 会回退读取 OBS 最新日志中的 DirectShow 视频采集设备分辨率。
+- 本机实测日志确认 OBS 画布为 `2560×1600`、推流输出为 `1724×1080`，当前 Switch 采集设备为 `2560×1440`；新实现只选择采集设备的 `2560×1440`，不会把画布或推流尺寸误作输入。
+- 输入优先级为真实游戏窗口、OBS 视频采集设备；`LosslessScaling.exe` 仍然只作为输出工具，不会成为输入目标。
+- 设置页新增“无游戏目标时读取 OBS 视频采集输入”，默认开启；配置项为 `feature.resolution_scaling.obs_capture_fallback`。
+- 设置页将“超分输出”改为“显示输出（显示器表面）”，明确同一显示器上的输出分辨率固定不变是正常现象。
+- OBS 日志只由后台线程检查，按文件时间和大小缓存；日志没有变化时不重复读取。单次读取最多 4 MiB，超大日志只读头尾片段。
+- QA 自检覆盖旧采集设备删除后选择新采集设备，并保留原有全屏边界检测；未修改游戏识别、`drawSeg()` 或现有指标顺序和样式。
+- v1.10.58 Release 与 `FPSOVERLAY_UI_QA` 均以 `/W4 /permissive- /Zi` 无警告编译通过；QA 保持响应并以代码 0 正常退出，正式 Release 未由 Codex 启动。
 
 ## v1.10.57 超分分辨率检测
 

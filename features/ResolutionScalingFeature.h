@@ -18,6 +18,8 @@ public:
 
     void SetShowOverlay(bool value) { showOverlay_ = value; }
     bool ShowOverlay() const { return showOverlay_; }
+    void SetObsCaptureFallback(bool value);
+    bool ObsCaptureFallback() const { return obsCaptureFallback_; }
 
     void Init() override;
     void Update(FeatureContext& context) override;
@@ -33,4 +35,5 @@ private:
     std::unique_ptr<Impl> impl_;
     bool enabled_ = true;
     bool showOverlay_ = true;
+    bool obsCaptureFallback_ = true;
 };

@@ -259,8 +259,10 @@ void FeatureRegistry::LoadSettings(const FeatureSettings& settings)
             }
         } else if (std::strcmp(feature->configKey(), "feature.resolution_scaling") == 0) {
             feature->setEnabled(settings.resolutionScalingEnabled);
-            if (auto* f = AsResolutionScaling(feature.get()))
+            if (auto* f = AsResolutionScaling(feature.get())) {
                 f->SetShowOverlay(settings.resolutionScalingShowOverlay);
+                f->SetObsCaptureFallback(settings.resolutionScalingObsCaptureFallback);
+            }
         } else if (std::strcmp(feature->configKey(), "feature.laptop_power") == 0) {
             feature->setEnabled(settings.laptopPowerEnabled);
             if (auto* f = AsLaptopPower(feature.get()))
@@ -293,8 +295,10 @@ FeatureSettings FeatureRegistry::GetSettings() const
             }
         } else if (std::strcmp(feature->configKey(), "feature.resolution_scaling") == 0) {
             settings.resolutionScalingEnabled = feature->enabled();
-            if (auto* f = AsResolutionScaling(feature.get()))
+            if (auto* f = AsResolutionScaling(feature.get())) {
                 settings.resolutionScalingShowOverlay = f->ShowOverlay();
+                settings.resolutionScalingObsCaptureFallback = f->ObsCaptureFallback();
+            }
         } else if (std::strcmp(feature->configKey(), "feature.laptop_power") == 0) {
             settings.laptopPowerEnabled = feature->enabled();
             if (auto* f = AsLaptopPower(feature.get()))
