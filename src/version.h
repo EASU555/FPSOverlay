@@ -5,12 +5,12 @@
 // - Refresh VER_BUILD_DATE / VER_BUILD_TIME for every delivered Release build.
 #define VER_MAJOR 1
 #define VER_MINOR 10
-#define VER_PATCH 59
+#define VER_PATCH 60
 #define VER_BUILD 0
 
-#define VER_BUILD_DATE "2026-08-04"
-#define VER_BUILD_TIME "20:28"
-#define VER_BUILD_STAMP "20260804-2028"
+#define VER_BUILD_DATE "2026-08-07"
+#define VER_BUILD_TIME "15:44"
+#define VER_BUILD_STAMP "20260807-1544"
 
 #define VER_STRINGIFY2(x) #x
 #define VER_STRINGIFY(x) VER_STRINGIFY2(x)

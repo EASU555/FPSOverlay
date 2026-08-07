@@ -39,6 +39,9 @@ constexpr ULONGLONG kTargetStableMs = 2000;
 constexpr ULONGLONG kLongUpdateGapMs = 10000;
 constexpr ULONGLONG kSampleIntervalMs = 1000;
 constexpr double kAutoOpenDurationSeconds = 30.0;
+constexpr double kFpsStatisticsWarmupSeconds = 30.0;
+constexpr float kMinimumReportFps = 5.0f;
+constexpr float kMaximumReportFps = 1000.0f;
 constexpr size_t kMaxSamples = 8u * 60u * 60u;
 constexpr size_t kMaxHistoryEntries = 100;
 constexpr size_t kMaxHistoryFilesInspected = 10000;
@@ -206,6 +209,12 @@ bool ValidTemperature(float value)
 bool ValidPower(float value)
 {
     return IsFinite(value) && value > 0.0f;
+}
+
+bool ValidReportFps(double elapsedSeconds, float value)
+{
+    return elapsedSeconds >= kFpsStatisticsWarmupSeconds && IsFinite(value) &&
+           value >= kMinimumReportFps && value <= kMaximumReportFps;
 }
 
 std::string WideToUtf8(const std::wstring& value)
@@ -543,6 +552,17 @@ double CalculateOnePercentLow(const std::vector<GameSessionSample>& samples,
     return sum / static_cast<double>(lowCount);
 }
 
+void RecalculateFpsStatistics(SessionData& session)
+{
+    session.statistics[static_cast<size_t>(MetricId::Fps)] =
+        CalculateStatistics(session.samples, MetricId::Fps);
+    session.onePercentLowFps = CalculateOnePercentLow(
+        session.samples, session.hasOnePercentLowFps);
+    session.onePercentLowFromFrameTimes = false;
+    session.onePercentLowFrameSamples =
+        session.statistics[static_cast<size_t>(MetricId::Fps)].validSamples;
+}
+
 bool SampleHasAnyValidValue(const GameSessionSample& sample)
 {
     return sample.fpsValid || sample.cpuUsageValid || sample.cpuTemperatureValid ||
@@ -621,7 +641,11 @@ void FinalizeLiveStatistics(SessionData& session)
     size_t fpsSamples = 0;
     for (const uint32_t count : session.fpsHistogramCounts)
         fpsSamples += count;
-    if (!session.onePercentLowFromFrameTimes && fpsSamples > 0) {
+    session.onePercentLowFps = 0.0;
+    session.hasOnePercentLowFps = false;
+    session.onePercentLowFromFrameTimes = false;
+    session.onePercentLowFrameSamples = fpsSamples;
+    if (fpsSamples > 0) {
         size_t remaining = (std::max)(
             static_cast<size_t>(1),
             static_cast<size_t>(std::ceil(static_cast<double>(fpsSamples) * 0.01)));
@@ -660,8 +684,7 @@ void CalculateSessionStatistics(SessionData& session)
         session.statistics[index] = CalculateStatistics(
             session.samples, static_cast<MetricId>(index));
     }
-    session.onePercentLowFps = CalculateOnePercentLow(
-        session.samples, session.hasOnePercentLowFps);
+    RecalculateFpsStatistics(session);
 
     size_t validPowerSamples = 0;
     bool havePreviousPower = false;
@@ -713,6 +736,12 @@ void CalculateSessionStatistics(SessionData& session)
 #if defined(FPSOVERLAY_UI_QA)
 bool RunStatisticsSelfTest()
 {
+    if (ValidReportFps(kFpsStatisticsWarmupSeconds - 0.001, 60.0f) ||
+        !ValidReportFps(kFpsStatisticsWarmupSeconds, 60.0f) ||
+        ValidReportFps(60.0, 2.2f) || ValidReportFps(60.0, 1598.4f) ||
+        !ValidTemperature(101.0f)) {
+        return false;
+    }
     SessionData session;
     session.samples.reserve(200);
     for (int index = 1; index <= 200; ++index) {
@@ -1435,7 +1464,8 @@ std::shared_ptr<SessionData> LoadSessionCsv(const std::filesystem::path& path,
             output = static_cast<float>(value);
             return IsFinite(output);
         };
-        sample.fpsValid = readFloat(1, sample.fps) && sample.fps > 0.0f;
+        sample.fpsValid = readFloat(1, sample.fps) &&
+                          ValidReportFps(sample.elapsedSeconds, sample.fps);
         sample.cpuUsageValid = readFloat(2, sample.cpuUsage) &&
                                sample.cpuUsage >= 0.0f && sample.cpuUsage <= 100.0f;
         sample.cpuTemperatureValid = readFloat(3, sample.cpuTemperature) &&
@@ -1484,6 +1514,10 @@ std::shared_ptr<SessionData> LoadSessionCsv(const std::filesystem::path& path,
     } else {
         CalculateSessionStatistics(*session);
     }
+    // Older reports may contain startup Present bursts or a 1% Low snapshot
+    // from only the last target segment. Rebuild FPS statistics from the full
+    // filtered timeline while preserving all other recorded statistics.
+    RecalculateFpsStatistics(*session);
     return session;
 }
 
@@ -2899,8 +2933,8 @@ struct GameSessionReportFeature::Impl {
     {
         GameSessionSample sample;
         sample.elapsedSeconds = SessionElapsedSeconds(*activeSession, now);
-        sample.fpsValid = sample.elapsedSeconds >= 2.0 &&
-                          IsFinite(context.fps) && context.fps > 0.0f;
+        sample.fpsValid = context.gameProcessId == activeSession->processId &&
+                          ValidReportFps(sample.elapsedSeconds, context.fps);
         if (sample.fpsValid)
             sample.fps = context.fps;
 
@@ -2965,17 +2999,6 @@ struct GameSessionReportFeature::Impl {
         if (!activeSession || now - activeSession->lastSampleTick < kSampleIntervalMs)
             return;
         activeSession->lastSampleTick = now;
-        if (context.hasFrameTimeOnePercentLowFps &&
-            context.frameTimeStatsProcessId == activeSession->processId &&
-            IsFinite(context.frameTimeOnePercentLowFps) &&
-            context.frameTimeOnePercentLowFps > 0.0f) {
-            activeSession->onePercentLowFps =
-                context.frameTimeOnePercentLowFps;
-            activeSession->hasOnePercentLowFps = true;
-            activeSession->onePercentLowFromFrameTimes = true;
-            activeSession->onePercentLowFrameSamples =
-                context.frameTimeSampleCount;
-        }
         GameSessionSample sample = MakeSample(context, now);
         AccumulateLiveSample(*activeSession, sample);
         if (activeSession->samples.size() >= kMaxSamples) {
@@ -3007,12 +3030,6 @@ struct GameSessionReportFeature::Impl {
         FeatureContext sampleContext = context;
         sampleContext.fps = 0.0f;
         sampleContext.frametimeMs = 0.0f;
-        if (context.hasEtwGameFps &&
-            context.etwGameProcessId == activeSession->processId &&
-            IsFinite(context.etwGameFps) && context.etwGameFps > 0.0f) {
-            sampleContext.fps = context.etwGameFps;
-            sampleContext.frametimeMs = 1000.0f / context.etwGameFps;
-        }
         Sample(sampleContext, now);
     }
 
@@ -3344,8 +3361,7 @@ struct GameSessionReportFeature::Impl {
         if (!test.activeSession ||
             test.activeSession->totalSampleCount <= samplesBeforeBackground ||
             test.activeSession->samples.empty() ||
-            !test.activeSession->samples.back().fpsValid ||
-            std::abs(test.activeSession->samples.back().fps - 55.0f) > 0.01f) {
+            test.activeSession->samples.back().fpsValid) {
             return false;
         }
         missingContext.etwGameProcessId = GetCurrentProcessId() + 1;
@@ -3444,13 +3460,27 @@ struct GameSessionReportFeature::Impl {
         session->gameName = "=1+1 中文路径 QA";
         session->startLocal = CurrentLocalTime();
         session->endLocal = session->startLocal;
-        session->durationSeconds = 1.0;
-        GameSessionSample sample;
-        sample.elapsedSeconds = 1.0;
-        sample.fps = 60.0f;
-        sample.fpsValid = true;
-        session->samples.push_back(sample);
+        session->durationSeconds = 32.0;
+        GameSessionSample startupSample;
+        startupSample.elapsedSeconds = 2.0;
+        startupSample.fps = 1598.4f;
+        startupSample.fpsValid = true;
+        session->samples.push_back(startupSample);
+        GameSessionSample gameplaySample;
+        gameplaySample.elapsedSeconds = 31.0;
+        gameplaySample.fps = 60.0f;
+        gameplaySample.fpsValid = true;
+        session->samples.push_back(gameplaySample);
+        GameSessionSample invalidLowSample;
+        invalidLowSample.elapsedSeconds = 32.0;
+        invalidLowSample.fps = 2.2f;
+        invalidLowSample.fpsValid = true;
+        session->samples.push_back(invalidLowSample);
         CalculateSessionStatistics(*session);
+        session->onePercentLowFps = 11.1;
+        session->hasOnePercentLowFps = true;
+        session->onePercentLowFromFrameTimes = true;
+        session->onePercentLowFrameSamples = 3432;
         const std::string csvText = BuildCsv(*session);
         const bool energyUnitValid =
             csvText.find("实际用电量(度),") != std::string::npos &&
@@ -3478,6 +3508,8 @@ struct GameSessionReportFeature::Impl {
         std::string loadError;
         const std::shared_ptr<SessionData> loaded =
             LoadSessionCsv(session->csvPath, loadError);
+        const MetricStatistics* loadedFps = loaded
+            ? &loaded->statistics[static_cast<size_t>(MetricId::Fps)] : nullptr;
         HistoryEntry historyEntry;
         std::string entryReadError;
         const bool historyEntryValid =
@@ -3491,6 +3523,12 @@ struct GameSessionReportFeature::Impl {
                loaded->gameName == session->gameName &&
                loaded->processName == session->processName &&
                loaded->samples.size() == session->samples.size() &&
+               loadedFps && loadedFps->validSamples == 1 &&
+               std::fabs(loadedFps->average - 60.0) < 0.0001 &&
+               loaded->hasOnePercentLowFps &&
+               std::fabs(loaded->onePercentLowFps - 60.0) < 0.0001 &&
+               !loaded->onePercentLowFromFrameTimes &&
+               loaded->onePercentLowFrameSamples == 1 &&
                historyEntryValid && historyEntry.gameName == session->gameName &&
                historyEntry.processName == session->processName &&
                loadError.empty() && entryReadError.empty() && !removeError;

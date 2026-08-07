@@ -2932,7 +2932,8 @@ static bool IsKnownDesktopProcess(const char* exeName)
         "obs.exe", "obs64.exe", "obs-browser-page.exe",
         "bilibili.exe", "potplayermini64.exe", "potplayermini.exe", "vlc.exe",
         "snippingtool.exe", "pickerhost.exe", "screenclippinghost.exe",
-        "wallpaper64.exe", "wallpaper32.exe", "wallpaperservice32.exe"
+        "wallpaper64.exe", "wallpaper32.exe", "wallpaperservice32.exe",
+        "wallpaperui.exe"
     };
     for (const char* name : desktopApps) {
         if (ExecutableNameEquals(exeName, name))
@@ -9961,6 +9962,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
         !IsKnownDesktopProcess("ACE-Helper.exe") ||
         !IsKnownDesktopProcess("EasyAntiCheat_EOS.exe") ||
         !IsKnownDesktopProcess("obs64.exe") ||
+        !IsKnownDesktopProcess("wallpaperui.exe") ||
         IsKnownDesktopProcess("helldivers2.exe (HELLDIVERS 2)") ||
         !HasStrongGameIdentity("shadPS4.exe", "C:\\Emulators\\shadPS4.exe") ||
         !RunEtwAccumulatorSelfTest()) {
