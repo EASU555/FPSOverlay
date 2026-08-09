@@ -1295,6 +1295,11 @@ static char          g_DesktopForegroundExe[320] = "";
 static char          g_DesktopVisibilityReason[160] = "disabled";
 static float         g_dpiScale   = 1.0f;
 static bool          g_ShowLiveSettings = false;
+static bool          g_LiveSettingsNativeWindow = false;
+static bool          g_LiveSettingsRestorePending = false;
+static bool          g_LiveSettingsPlacementValid = false;
+static bool          g_LiveSettingsWasMaximized = false;
+static RECT          g_LiveSettingsNormalRect = {};
 static ULONGLONG     g_SettingsRequestTick = 0;
 static bool          g_SettingsFirstFramePending = false;
 
@@ -8447,28 +8452,166 @@ static void SetClickThrough(bool enable)
     }
 }
 
+static bool RectHasPositiveArea(const RECT& rect)
+{
+    return rect.right > rect.left && rect.bottom > rect.top;
+}
+
+static bool GetPrimaryMonitorRect(RECT* outRect);
+
+static RECT ClampSettingsRectToWorkArea(RECT rect, const RECT& workArea)
+{
+    const int workLeft = static_cast<int>(workArea.left);
+    const int workTop = static_cast<int>(workArea.top);
+    const int workRight = static_cast<int>(workArea.right);
+    const int workBottom = static_cast<int>(workArea.bottom);
+    const int workWidth = (std::max)(1, workRight - workLeft);
+    const int workHeight = (std::max)(1, workBottom - workTop);
+    const int minWidth = (std::min)(ScalePx(kConfigDlgMinOuterW), workWidth);
+    const int minHeight = (std::min)(ScalePx(kConfigDlgMinOuterH), workHeight);
+    const bool hasPlacement = RectHasPositiveArea(rect);
+    const int defaultMaxWidth =
+        (std::max)(minWidth, static_cast<int>(workWidth * 0.90f));
+    const int defaultMaxHeight =
+        (std::max)(minHeight, static_cast<int>(workHeight * 0.90f));
+    int width = hasPlacement
+        ? rect.right - rect.left
+        : (std::min)(ScalePx(kConfigDlgOuterW), defaultMaxWidth);
+    int height = hasPlacement
+        ? rect.bottom - rect.top
+        : (std::min)(ScalePx(kConfigDlgOuterH), defaultMaxHeight);
+    width = std::clamp(width, minWidth, workWidth);
+    height = std::clamp(height, minHeight, workHeight);
+
+    int left = RectHasPositiveArea(rect)
+        ? static_cast<int>(rect.left)
+        : workLeft + (workWidth - width) / 2;
+    int top = RectHasPositiveArea(rect)
+        ? static_cast<int>(rect.top)
+        : workTop + (workHeight - height) / 2;
+    left = std::clamp(left, workLeft, workRight - width);
+    top = std::clamp(top, workTop, workBottom - height);
+    return {left, top, left + width, top + height};
+}
+
+static RECT ResolveLiveSettingsWindowRect(HWND hwnd)
+{
+    RECT desired = g_LiveSettingsPlacementValid
+        ? g_LiveSettingsNormalRect
+        : RECT{};
+    HMONITOR monitor = g_LiveSettingsPlacementValid
+        ? MonitorFromRect(&desired, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfo(monitor, &info)) {
+        if (!SystemParametersInfo(SPI_GETWORKAREA, 0, &info.rcWork, 0)) {
+            info.rcWork = {0, 0,
+                           GetSystemMetrics(SM_CXSCREEN),
+                           GetSystemMetrics(SM_CYSCREEN)};
+        }
+    }
+    return ClampSettingsRectToWorkArea(desired, info.rcWork);
+}
+
+static void CaptureLiveSettingsWindowPlacement(HWND hwnd)
+{
+    WINDOWPLACEMENT placement = {};
+    placement.length = sizeof(placement);
+    if (!hwnd || !GetWindowPlacement(hwnd, &placement))
+        return;
+
+    if (placement.showCmd != SW_SHOWMINIMIZED &&
+        placement.showCmd != SW_MINIMIZE &&
+        placement.showCmd != SW_SHOWMINNOACTIVE) {
+        g_LiveSettingsWasMaximized = placement.showCmd == SW_SHOWMAXIMIZED;
+    }
+    if (RectHasPositiveArea(placement.rcNormalPosition)) {
+        g_LiveSettingsNormalRect = placement.rcNormalPosition;
+        g_LiveSettingsPlacementValid = true;
+    }
+}
+
 static void SetLiveSettingsWindowLevel(bool settingsOpen)
 {
     if (!g_hwnd || g_Mode != MODE_OVERLAY)
         return;
 
-    if (settingsOpen &&
-        (g_OverlayOwnerWindow || GetWindow(g_hwnd, GW_OWNER))) {
-        SetWindowLongPtr(g_hwnd, GWLP_HWNDPARENT, 0);
-        g_OverlayOwnerWindow = nullptr;
-    }
-
-    SetWindowPos(
-        g_hwnd,
-        settingsOpen ? HWND_NOTOPMOST : HWND_TOPMOST,
-        0, 0, 0, 0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER |
-        SWP_SHOWWINDOW | (settingsOpen ? 0 : SWP_NOACTIVATE));
-
     if (settingsOpen) {
-        ShowWindow(g_hwnd, SW_SHOW);
+        const LONG_PTR currentStyle = GetWindowLongPtr(g_hwnd, GWL_STYLE);
+        const LONG_PTR currentExStyle = GetWindowLongPtr(g_hwnd, GWL_EXSTYLE);
+        if (g_LiveSettingsNativeWindow &&
+            (currentStyle & WS_CAPTION) != 0 &&
+            (currentExStyle & WS_EX_APPWINDOW) != 0) {
+            SetWindowPos(g_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER |
+                         SWP_SHOWWINDOW);
+            return;
+        }
+
+        if (g_OverlayOwnerWindow || GetWindow(g_hwnd, GW_OWNER)) {
+            SetWindowLongPtr(g_hwnd, GWLP_HWNDPARENT, 0);
+            g_OverlayOwnerWindow = nullptr;
+        }
+
+        ShowWindow(g_hwnd, SW_HIDE);
+        SetWindowLongPtr(g_hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW);
+        LONG_PTR exStyle = GetWindowLongPtr(g_hwnd, GWL_EXSTYLE);
+        exStyle &= ~(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+                     WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+        exStyle |= WS_EX_APPWINDOW;
+        SetWindowLongPtr(g_hwnd, GWL_EXSTYLE, exStyle);
+        SetWindowTextW(g_hwnd, L"FPSOverlay 设置中心");
+
+        const MARGINS normalMargins = {};
+        DwmExtendFrameIntoClientArea(g_hwnd, &normalMargins);
+        ApplyConfigWindowChrome(g_hwnd);
+        const RECT target = ResolveLiveSettingsWindowRect(g_hwnd);
+        SetWindowPos(g_hwnd, HWND_NOTOPMOST,
+                     target.left, target.top,
+                     target.right - target.left,
+                     target.bottom - target.top,
+                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        g_LiveSettingsNativeWindow = true;
+        RebuildUiForDpi(g_hwnd);
+        ShowWindow(g_hwnd,
+                   g_LiveSettingsWasMaximized ? SW_MAXIMIZE : SW_SHOWNORMAL);
         SetForegroundWindow(g_hwnd);
+        LogLine("Live settings native window opened: rect=%ld,%ld,%ld,%ld maximized=%d",
+                target.left, target.top, target.right, target.bottom,
+                g_LiveSettingsWasMaximized ? 1 : 0);
+        return;
     }
+
+    if (g_LiveSettingsNativeWindow)
+        CaptureLiveSettingsWindowPlacement(g_hwnd);
+
+    ShowWindow(g_hwnd, SW_HIDE);
+    SetWindowLongPtr(g_hwnd, GWL_STYLE, WS_POPUP);
+    LONG_PTR exStyle = GetWindowLongPtr(g_hwnd, GWL_EXSTYLE);
+    exStyle |= WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+               WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    exStyle &= ~static_cast<LONG_PTR>(WS_EX_APPWINDOW);
+    SetWindowLongPtr(g_hwnd, GWL_EXSTYLE, exStyle);
+    SetWindowTextW(g_hwnd, L"FPS Overlay");
+    SetLayeredWindowAttributes(g_hwnd, RGB(0, 0, 0), 255, LWA_ALPHA);
+    const MARGINS overlayMargins = {-1};
+    DwmExtendFrameIntoClientArea(g_hwnd, &overlayMargins);
+
+    RECT host = g_OverlayHostRect;
+    if (!RectHasPositiveArea(host)) {
+        if (!GetPrimaryMonitorRect(&host))
+            SystemParametersInfo(SPI_GETWORKAREA, 0, &host, 0);
+    }
+    SetWindowPos(g_hwnd, HWND_TOPMOST,
+                 host.left, host.top,
+                 host.right - host.left,
+                 host.bottom - host.top,
+                 SWP_FRAMECHANGED | SWP_NOOWNERZORDER |
+                 SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    g_LiveSettingsNativeWindow = false;
+    LogLine("Live settings native window closed: overlayRect=%ld,%ld,%ld,%ld",
+            host.left, host.top, host.right, host.bottom);
 }
 
 static bool RectEquals(const RECT& a, const RECT& b)
@@ -8715,6 +8858,13 @@ static void RestoreOverlayWindowAfterPowerResume()
 
     DetachOverlayOwnerWindow("power resume");
 
+    if (g_ShowLiveSettings) {
+        SetLiveSettingsWindowLevel(true);
+        LogLine("Power resume recovery: native settings window restored hwnd=%p",
+                g_hwnd);
+        return;
+    }
+
     LONG_PTR style = GetWindowLongPtr(g_hwnd, GWL_EXSTYLE);
     LONG_PTR restored = (style | WS_EX_LAYERED | WS_EX_TOOLWINDOW) &
                         ~static_cast<LONG_PTR>(WS_EX_APPWINDOW);
@@ -8842,6 +8992,8 @@ void SwitchToOverlay()
         wa.left, wa.top, w, h, nullptr, nullptr, g_hInstance, nullptr);
 
     g_Mode = MODE_OVERLAY;
+    g_LiveSettingsNativeWindow = false;
+    g_LiveSettingsRestorePending = false;
     g_OvlVisible = true;
     if (!g_hwnd) {
         LogLine("SwitchToOverlay failed: CreateWindowEx err=%lu",
@@ -8883,16 +9035,17 @@ void SwitchToConfig()
     PublishCommandTargetWindow(nullptr);
     DestroyWindow(g_hwnd);
 
-    const int cfgW = ScalePx(kConfigDlgOuterW);
-    const int ch = ScalePx(kConfigDlgOuterH);
-    int cx = (GetSystemMetrics(SM_CXSCREEN) - cfgW) / 2;
-    int cy = (GetSystemMetrics(SM_CYSCREEN) - ch) / 2;
+    const RECT configRect = ResolveLiveSettingsWindowRect(nullptr);
+    const int cfgW = configRect.right - configRect.left;
+    const int ch = configRect.bottom - configRect.top;
     g_hwnd = CreateWindowEx(0, "FPSOverlay", "FPS Overlay",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
-        cx, cy, cfgW, ch, nullptr, nullptr, g_hInstance, nullptr);
+        WS_OVERLAPPEDWINDOW,
+        configRect.left, configRect.top, cfgW, ch,
+        nullptr, nullptr, g_hInstance, nullptr);
     if (g_hwnd)
         PublishCommandTargetWindow(g_hwnd);
     ApplyConfigWindowChrome(g_hwnd);
+    SetWindowTextW(g_hwnd, L"FPSOverlay 设置中心");
 
     if (!g_hwnd || !InitBackends()) {
         LogLine("SwitchToConfig failed; returning to overlay recovery");
@@ -9178,6 +9331,15 @@ static void QueueShowSettings()
     g_Pending = CMD_SHOW_SETTINGS;
 }
 
+static void RequestCloseLiveSettings()
+{
+    if (!g_ShowLiveSettings)
+        return;
+    g_ShowLiveSettings = false;
+    g_LiveSettingsRestorePending = true;
+    g_listeningFor = 0;
+}
+
 static void FlushConfigIfDirty(bool force = false)
 {
     if (!g_ConfigDirty) return;
@@ -9188,6 +9350,18 @@ static void FlushConfigIfDirty(bool force = false)
         return;
     if (SaveConfig(g_Config))
         g_ConfigDirty = false;
+}
+
+static void FinishClosingLiveSettings()
+{
+    if (!g_LiveSettingsRestorePending)
+        return;
+    g_LiveSettingsRestorePending = false;
+    FlushConfigIfDirty(true);
+    g_isDragging = false;
+    g_liveSettingsBounds = {0, 0, 0, 0};
+    SetLiveSettingsWindowLevel(false);
+    SetClickThrough(true);
 }
 
 static void UpdateHotkeyCapture()
@@ -10072,8 +10246,7 @@ static void DrawSettingsSidebar(bool liveSettings)
                            (g_Mode == MODE_CONFIG ? "尚未启动" : "已隐藏"));
     if (liveSettings) {
         if (ImGui::Button("关闭设置", ImVec2(-1.0f, 0.0f))) {
-            g_ShowLiveSettings = false;
-            g_listeningFor = 0;
+            RequestCloseLiveSettings();
         }
     } else {
         SettingsUi::Muted("硬件监控控制台");
@@ -10082,10 +10255,102 @@ static void DrawSettingsSidebar(bool liveSettings)
     ImGui::PopStyleColor();
 }
 
+static void DrawSettingsStatusBar(bool liveSettings)
+{
+    const bool sensorsInitialized =
+        g_lhwmInitFinished.load(std::memory_order_acquire);
+    const bool sensorsAvailable =
+        g_lhwmAvailable.load(std::memory_order_relaxed);
+    const DWORD targetPid = g_targetPid.load(std::memory_order_relaxed);
+    const bool gameActive =
+        liveSettings && g_FeatureContext.isInGame && targetPid != 0;
+
+    const char* primary = gameActive
+        ? "游戏监测中"
+        : (liveSettings ? "等待游戏目标" :
+           (sensorsInitialized ? "设置中心" : "传感器初始化中"));
+    const ImVec4 primaryColor = gameActive
+        ? SettingsUi::Success()
+        : (sensorsInitialized ? SettingsUi::Accent() : SettingsUi::Warning());
+
+    char detail[128] = {};
+    if (gameActive) {
+        if (g_FeatureContext.fps > 0.0f) {
+            snprintf(detail, sizeof(detail), "PID %lu  |  %.0f FPS",
+                     static_cast<unsigned long>(targetPid),
+                     g_FeatureContext.fps);
+        } else {
+            snprintf(detail, sizeof(detail), "PID %lu  |  FPS 等待采样",
+                     static_cast<unsigned long>(targetPid));
+        }
+    } else if (!sensorsInitialized) {
+        snprintf(detail, sizeof(detail), "%s", "正在后台加载硬件传感器");
+    } else {
+        snprintf(detail, sizeof(detail), "%s",
+                 sensorsAvailable ? "硬件传感器已就绪" : "部分硬件指标显示 N/A");
+    }
+
+    char build[64] = {};
+    snprintf(build, sizeof(build), "%s  |  %d%%",
+             VER_SHORT_STRING,
+             static_cast<int>(std::lround(g_dpiScale * 100.0f)));
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg,
+                          ImVec4(0.037f, 0.041f, 0.052f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border,
+                          ImVec4(0.16f, 0.18f, 0.22f, 1.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
+    ImGui::BeginChild("##settings_status_bar",
+                      ImVec2(0.0f, 32.0f * g_dpiScale),
+                      ImGuiChildFlags_Borders |
+                          ImGuiChildFlags_AlwaysUseWindowPadding);
+
+    const float lineHeight = ImGui::GetTextLineHeight();
+    const ImVec2 dotStart = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddCircleFilled(
+        ImVec2(dotStart.x + 5.0f * g_dpiScale,
+               dotStart.y + lineHeight * 0.5f),
+        3.0f * g_dpiScale,
+        ImGui::ColorConvertFloat4ToU32(primaryColor));
+    ImGui::Dummy(ImVec2(12.0f * g_dpiScale, lineHeight));
+    ImGui::SameLine(0.0f, 4.0f * g_dpiScale);
+    ImGui::TextColored(primaryColor, "%s", primary);
+
+    const float availableWidth = ImGui::GetWindowContentRegionMax().x -
+                                 ImGui::GetWindowContentRegionMin().x;
+    const bool showDetail = availableWidth >= 610.0f * g_dpiScale;
+    if (showDetail) {
+        ImGui::SameLine(0.0f, 12.0f * g_dpiScale);
+        ImGui::TextColored(SettingsUi::MutedColor(), "%s", detail);
+    }
+
+    const float buildWidth = ImGui::CalcTextSize(build).x;
+    const float buildX = ImGui::GetWindowContentRegionMax().x - buildWidth;
+    float leftWidth = 16.0f * g_dpiScale + ImGui::CalcTextSize(primary).x;
+    if (showDetail) {
+        leftWidth += 12.0f * g_dpiScale + ImGui::CalcTextSize(detail).x;
+    }
+    const float leftEnd = ImGui::GetWindowContentRegionMin().x + leftWidth;
+    if (buildX > leftEnd + 12.0f * g_dpiScale) {
+        ImGui::SameLine(buildX);
+        ImGui::TextColored(SettingsUi::MutedColor(), "%s", build);
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(2);
+}
+
 static void DrawSettingsDashboard(bool liveSettings, bool& changed)
 {
     if (g_SettingsFont)
         ImGui::PushFont(g_SettingsFont);
+
+    const float statusHeight = 32.0f * g_dpiScale;
+    const float statusGap = ImGui::GetStyle().ItemSpacing.y;
+    ImGui::BeginChild("##settings_workspace",
+                      ImVec2(0.0f, -(statusHeight + statusGap)),
+                      ImGuiChildFlags_None);
     DrawSettingsSidebar(liveSettings);
     ImGui::SameLine(0.0f, 0.0f);
     ImGui::BeginChild("##settings_content", ImVec2(0.0f, 0.0f),
@@ -10118,6 +10383,9 @@ static void DrawSettingsDashboard(bool liveSettings, bool& changed)
     ImGui::Spacing();
     DrawSettingsPageContent(changed);
     ImGui::EndChild();
+    ImGui::EndChild();
+
+    DrawSettingsStatusBar(liveSettings);
     if (g_SettingsFont)
         ImGui::PopFont();
 }
@@ -10128,23 +10396,19 @@ static void DrawLiveSettingsPanel()
 
     bool changed = false;
     const ImVec2 display = ImGui::GetIO().DisplaySize;
-    const ImVec2 minSize(760.0f * g_dpiScale, 520.0f * g_dpiScale);
-    const ImVec2 maxSize((std::max)(minSize.x, display.x - 24.0f * g_dpiScale),
-                         (std::max)(minSize.y, display.y - 24.0f * g_dpiScale));
-    ImGui::SetNextWindowSizeConstraints(minSize, maxSize);
-    ImGui::SetNextWindowSize(ImVec2(1080.0f * g_dpiScale, 720.0f * g_dpiScale),
-                             ImGuiCond_FirstUseEver);
-    if (g_SettingsFirstFramePending) {
-        const ImVec2 center(display.x * 0.5f, display.y * 0.5f);
-        ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    }
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(display);
 
     SettingsUi::PushTheme();
     if (g_SettingsFirstFramePending)
         g_SettingsTrace.settingsBeginStartUs = PerfNowUs();
-    const bool expanded =
-        ImGui::Begin("FPS Overlay 设置中心", &g_ShowLiveSettings,
-                     ImGuiWindowFlags_NoCollapse);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    const bool expanded = ImGui::Begin(
+        "##live_settings_dashboard", nullptr,
+        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+            ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+            ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleVar();
     if (g_SettingsFirstFramePending)
         g_SettingsTrace.settingsBeginEndUs = PerfNowUs();
     if (!expanded) {
@@ -10155,13 +10419,16 @@ static void DrawLiveSettingsPanel()
 
     DrawSettingsDashboard(true, changed);
 
-    const ImVec2 actualPos = ImGui::GetWindowPos();
-    const ImVec2 actualSize = ImGui::GetWindowSize();
-    g_liveSettingsBounds = {
-        (LONG)actualPos.x, (LONG)actualPos.y,
-        (LONG)(actualPos.x + actualSize.x),
-        (LONG)(actualPos.y + actualSize.y)
-    };
+    RECT client = {};
+    POINT topLeft = {};
+    if (GetClientRect(g_hwnd, &client) && ClientToScreen(g_hwnd, &topLeft)) {
+        g_liveSettingsBounds = {
+            topLeft.x,
+            topLeft.y,
+            topLeft.x + client.right - client.left,
+            topLeft.y + client.bottom - client.top
+        };
+    }
 
     if (changed) MarkConfigDirty();
     ImGui::End();
@@ -10283,16 +10550,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
     RegisterClassExA(&trayClass);
 
     // ── Config window (freely resizable in both dimensions) ──
-    const int cfgW = ScalePx(kConfigDlgOuterW);
-    const int ch = ScalePx(kConfigDlgOuterH);
-    int cx = (GetSystemMetrics(SM_CXSCREEN) - cfgW) / 2;
-    int cy = (GetSystemMetrics(SM_CYSCREEN) - ch) / 2;
+    const RECT configRect = ResolveLiveSettingsWindowRect(nullptr);
+    const int cfgW = configRect.right - configRect.left;
+    const int ch = configRect.bottom - configRect.top;
     g_hwnd = CreateWindowEx(0, wc.lpszClassName, "FPS Overlay",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
-        cx, cy, cfgW, ch, nullptr, nullptr, hInst, nullptr);
+        WS_OVERLAPPEDWINDOW,
+        configRect.left, configRect.top, cfgW, ch,
+        nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) return 1;
     PublishCommandTargetWindow(g_hwnd);
     ApplyConfigWindowChrome(g_hwnd);
+    SetWindowTextW(g_hwnd, L"FPSOverlay 设置中心");
     RefreshDpiScale(g_hwnd);
 
     // ── Check admin privileges (app should always run as admin via manifest) ──
@@ -10495,6 +10763,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
         // ══════════════════════════════════════════════════════════════
         if (g_Mode == MODE_CONFIG)
         {
+            if (IsIconic(g_hwnd)) {
+                MsgWaitForMultipleObjectsEx(
+                    0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                continue;
+            }
+
             // ── Hotkey listener (runs even during config rendering) ──
             if (g_listeningFor != 0) {
                 // Check if ESC was pressed to cancel
@@ -10947,6 +11221,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
         // ══════════════════════════════════════════════════════════════
         else
         {
+            if (g_LiveSettingsRestorePending) {
+                FinishClosingLiveSettings();
+                continue;
+            }
+
             // ── Hotkeys (user-configurable) ──
             if (g_ShowLiveSettings || g_listeningFor != 0) {
                 UpdateHotkeyCapture();
@@ -11314,6 +11593,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 g_OvlVisible = g_FeatureContext.requestOverlayVisible;
             }
 
+            if (g_ShowLiveSettings && IsIconic(g_hwnd)) {
+                MsgWaitForMultipleObjectsEx(
+                    0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                continue;
+            }
+
             // Monitoring and Feature updates above must continue while the
             // transparent window is hidden. Only skip window placement and
             // rendering so active game reports retain a complete timeline.
@@ -11375,7 +11660,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             bool ctrlHeld = interactionActive;
             const bool cursorOverLiveSettings =
                 g_ShowLiveSettings && PtInRect(&g_liveSettingsBounds, cursorPt);
-            const bool wantsOverlayInput = ctrlHeld || cursorOverLiveSettings;
+            const bool wantsOverlayInput =
+                g_ShowLiveSettings || ctrlHeld || cursorOverLiveSettings;
             
             // Manage click-through state
             // IMPORTANT: Don't re-enable click-through while mouse button is held
@@ -12604,16 +12890,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 ImGui::PopStyleVar(4);
             }
 
-            const bool liveSettingsWasOpen = g_ShowLiveSettings;
             DrawLiveSettingsPanel();
-            if (liveSettingsWasOpen && !g_ShowLiveSettings) {
-                FlushConfigIfDirty(true);
-                g_isDragging = false;
-                g_liveSettingsBounds = {0, 0, 0, 0};
-                SetLiveSettingsWindowLevel(false);
-            }
-            if (liveSettingsWasOpen && !g_ShowLiveSettings && !ctrlHeld && !leftMouseDown)
-                SetClickThrough(true);
+            if (g_LiveSettingsRestorePending)
+                FinishClosingLiveSettings();
 
             Present(0, 0, 0, 0);
             if (!g_ShowLiveSettings && !g_isDragging && g_listeningFor == 0)
@@ -12659,7 +12938,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     switch (msg)
     {
     case WM_CLOSE:
-        if (g_Mode == MODE_CONFIG) g_Running = false;
+        if (g_Mode == MODE_CONFIG) {
+            g_Running = false;
+        } else if (g_ShowLiveSettings) {
+            RequestCloseLiveSettings();
+        }
         return 0;
     case WM_DESTROY:
         if (g_commandTargetHwnd.load(std::memory_order_acquire) == hWnd)
@@ -12688,7 +12971,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         return 0;
     case WM_GETMINMAXINFO:
-        if (g_Mode == MODE_CONFIG && lParam) {
+        if ((g_Mode == MODE_CONFIG || g_ShowLiveSettings) && lParam) {
             MINMAXINFO* mmi = (MINMAXINFO*)lParam;
             mmi->ptMinTrackSize.x = ScalePx(kConfigDlgMinOuterW);
             mmi->ptMinTrackSize.y = ScalePx(kConfigDlgMinOuterH);

@@ -4,8 +4,8 @@
 
 ## 当前交付状态
 
-- 当前版本：`v1.10.62`
-- 编译时间标识：`20260809-1531`
+- 当前版本：`v1.10.63`
+- 编译时间标识：`20260809-1603`
 - 项目根目录：`C:\Users\ROG\Desktop\FPSOverlay_完整项目`
 - 当前源码：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\源代码`
 - 当前发布程序：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\发布程序`
@@ -45,6 +45,7 @@
   - `overlay_v1.10.60_20260807-1544.exe`
   - `overlay_v1.10.61_20260809-1414.exe`
   - `overlay_v1.10.62_20260809-1531.exe`
+  - `overlay_v1.10.63_20260809-1603.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
   - `FPSOverlay-v1.10.52-windows-x64.zip`
@@ -69,8 +70,22 @@
   - `FPSOverlay-v1.10.61-source.zip`
   - `FPSOverlay-v1.10.62-windows-x64.zip`
   - `FPSOverlay-v1.10.62-source.zip`
-- 发布目录根部 `overlay.exe` 已同步为 `v1.10.62`。
-- 最近归档：`旧版本归档\2026-08-09_1528_v1.10.61_功耗估算迭代前`
+  - `FPSOverlay-v1.10.63-windows-x64.zip`
+  - `FPSOverlay-v1.10.63-source.zip`
+- 发布目录根部 `overlay.exe` 已同步为 `v1.10.63`。
+- 最近归档：`旧版本归档\2026-08-09_1550_v1.10.62_设置窗口桌面化前`
+
+## v1.10.63 设置中心标准桌面窗口
+
+- 根因：托盘打开的设置中心原本只是绘制在全屏透明 Overlay 宿主中的 ImGui 浮窗，因此没有独立任务栏入口、原生标题栏、最大化按钮或 Windows 贴靠行为，看起来和操作上都不像正常桌面程序窗口。
+- 托盘设置现在在同一 HWND 上临时切换为 `WS_OVERLAPPEDWINDOW + WS_EX_APPWINDOW`，显示原生标题栏、任务栏入口、最小化、最大化、拖动缩放与 Snap Layout；监控主循环和 `MODE_OVERLAY` 保持运行，ETW、传感器及游戏会话不会因打开设置而重启。
+- 关闭设置时保存普通窗口位置、尺寸和最大化状态，再恢复 `WS_POPUP`、置顶、分层透明、工具窗口、无激活和鼠标穿透属性；QA 已验证关闭后可再次打开，且最大化状态能够恢复。
+- 初始配置窗口也改用标准可最大化窗口；设置窗口最小 `720×520`、默认 `1120×760` 逻辑像素，按显示器工作区和 Per-Monitor DPI 约束，避免窗口生成在屏幕外或高 DPI 下过大。
+- 设置页底部新增固定响应式状态栏，显示运行状态、PID/FPS、传感器状态、版本和 DPI；窄窗口会隐藏次要详情。宽屏与窄屏 QA 截图均确认内容、侧栏和状态栏无重叠。
+- 休眠恢复路径会识别设置中心是否仍打开并恢复对应的标准窗口外壳；设置最小化期间继续执行监控和 Feature 更新，只暂停无意义的渲染。
+- v1.10.63 Release 与 `FPSOVERLAY_UI_QA` 均以 `/W4 /permissive- /Zi` 无警告编译通过。QA 已验证初始设置与托盘设置的缩放、最小化、最大化、关闭恢复、再次打开和高 DPI 响应式布局；正式 Release 未由 Codex 启动。
+- Release SHA256：`BE427EC78F7CF03BCAE4F898A9D17E3A53616299B23EDA155334CBDEB4C2951C`。
+- 未修改 `drawSeg()`、游戏加加、Steam、垂直或水平 Overlay 的指标顺序与绘制样式。
 
 ## v1.10.62 G815LR 功耗估算二次实测迭代
 
