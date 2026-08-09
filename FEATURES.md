@@ -47,7 +47,7 @@
 - 游戏窗口枚举缓存 500ms，前台进程身份和强游戏判定使用短期缓存；Overlay 置顶刷新频率保持不变。
 - LHWM、功耗对比和电池查询使用常驻后台工作线程；视频音频会话每秒刷新，进程树每 2 秒刷新。
 - 长报告曲线按屏幕像素生成最小/最大包络，悬停使用二分定位；样本上限与原有降采样保护保持不变。
-- 构建脚本支持 `vswhere`，GitHub Actions 会在 Windows 上同时执行 Release 与 UI QA 构建。
+- 构建脚本支持 `vswhere`，GitHub Actions 会在 Windows 上同时执行 Release 与 UI QA 构建；VCXProj 关闭自动 manifest/UAC 片段生成，统一使用项目自带的 Release/QA manifest。
 - 未修改 `drawSeg()`、游戏加加、Steam、垂直或水平 Overlay 的指标顺序和绘制样式。
 
 ## LaptopPowerFeature 数据来源

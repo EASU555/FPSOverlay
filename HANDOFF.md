@@ -79,9 +79,9 @@
 - 游戏顶层窗口 `EnumWindows` 从约 16ms 一次改为缓存并每 500ms 复核；前台进程身份合并为一次 `OpenProcess`，强游戏身份和 LHWM 慢状态均增加短期缓存。
 - LHWM 完整采样、功耗对比采样和 Windows 电池查询改用常驻后台工作线程；视频音频会话改为每秒扫描、进程树每 2 秒刷新，均不增加同步传感器查询。
 - 长会话 ImGui 曲线按可见像素桶保留最小/最大包络，悬停查找改为二分定位，避免 8 小时报告每帧提交数万条线段。
-- 构建脚本优先通过 `vswhere` 定位 MSVC，并增加 GitHub Windows Release/QA 构建工作流。
-- Release SHA256：`38ADE3E1927834235F263853639B1673B724D17523EA5E204A8E39F6E148351D`。
-- v1.10.61 Release 与 `FPSOVERLAY_UI_QA` 均以 `/W4 /permissive- /Zi` 无警告编译通过；QA 启动自检、隐藏、合成休眠/唤醒、恢复响应和优雅退出均通过，退出码为 0。正式 Release 未由 Codex 启动。
+- 构建脚本优先通过 `vswhere` 定位 MSVC，并增加 GitHub Windows Release/QA 构建工作流；VCXProj 只使用 `resource.rc` 内嵌的应用 manifest，禁用 MSBuild 重复生成的 manifest/UAC 片段。
+- Release SHA256：`36F3EFEEB41A5C5F2ADFD67DD92CF90C2100E5E9ABF6E1E76275F2C7317E4996`。
+- v1.10.61 Release 与 `FPSOVERLAY_UI_QA` 均以 `/W4 /permissive- /Zi` 无警告编译通过；GitHub Windows 新版 MSBuild 的 Release/QA 双构建通过。QA 启动自检、隐藏、合成休眠/唤醒、恢复响应和优雅退出均通过，退出码为 0。正式 Release 未由 Codex 启动。
 - 未修改 `drawSeg()`、游戏加加、Steam、垂直或水平 Overlay 的指标顺序与绘制样式。
 
 ## v1.10.60 游戏报告异常 FPS 修复

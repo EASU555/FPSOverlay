@@ -1212,9 +1212,9 @@
 - [x] LHWM 完整采样、功耗对比采样及电池查询均改为常驻后台工作线程，并在程序退出时通知、等待和回收。
 - [x] 视频全屏后台检测改为音频会话每 1000ms、进程树每 2000ms，主线程仍只读缓存。
 - [x] 长报告曲线绘制数量受像素桶限制，悬停点使用 `lower_bound` 定位；空状态和 N/A 逻辑保持不变。
-- [x] `build-msvc.bat` 与 `build-ui-qa.bat` 已通过 `vswhere`/原有回退路径实测编译；新增 GitHub Windows 双构建工作流。
+- [x] `build-msvc.bat` 与 `build-ui-qa.bat` 已通过 `vswhere`/原有回退路径实测编译；GitHub Windows 新版 MSBuild 的 Release/UI QA 双构建通过，VCXProj 不再重复嵌入 manifest。
 - [x] v1.10.61 Release 与 `FPSOVERLAY_UI_QA` 均以 `/W4 /permissive- /Zi` 无警告编译通过。
-- [x] Release `FileVersion=1.10.61.0`，`ProductVersion=v1.10.61 (2026-08-09 14:14)`，SHA256 为 `38ADE3E1927834235F263853639B1673B724D17523EA5E204A8E39F6E148351D`。
+- [x] Release `FileVersion=1.10.61.0`，`ProductVersion=v1.10.61 (2026-08-09 14:14)`，SHA256 为 `36F3EFEEB41A5C5F2ADFD67DD92CF90C2100E5E9ABF6E1E76275F2C7317E4996`。
 - [x] QA 运行后通过全部启动自检；合成隐藏、休眠、自动唤醒和恢复检查后保持响应，并由应用退出命令以代码 0 正常结束。
 - [x] `src/main.cpp` 静态差异不包含 `drawSeg()`、游戏加加、Steam、垂直或水平 Overlay 绘制函数。
 - [ ] 用户实机长时间游戏后核对 1% Low 来源显示“完整帧时间”，并与 PresentMon/游戏工具同场结果对照。
