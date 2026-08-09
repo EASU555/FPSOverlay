@@ -45,12 +45,14 @@
     <OutDir>$(ProjectDir)build\overlay\</OutDir>
     <IntDir>$(ProjectDir)build\obj\Debug\</IntDir>
     <TargetName>overlay</TargetName>
+    <GenerateManifest>false</GenerateManifest>
   </PropertyGroup>
   
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <OutDir>$(ProjectDir)build\overlay\</OutDir>
     <IntDir>$(ProjectDir)build\obj\Release\</IntDir>
     <TargetName>overlay</TargetName>
+    <GenerateManifest>false</GenerateManifest>
   </PropertyGroup>
   
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
@@ -71,7 +73,6 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;dwmapi.lib;gdi32.lib;advapi32.lib;ole32.lib;oleaut32.lib;wbemuuid.lib;psapi.lib;version.lib;windowscodecs.lib;setupapi.lib;pdh.lib;PowrProf.lib;iphlpapi.lib;taskschd.lib;ws2_32.lib;$(ProjectDir)libs\lhwm\lhwm-cpp-wrapper.lib;$(ProjectDir)libs\lhwm\mscoree.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <GenerateManifest>false</GenerateManifest>
       <EnableUAC>false</EnableUAC>
     </Link>
   </ItemDefinitionGroup>
@@ -99,7 +100,6 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <ProgramDatabaseFile>$(OutDir)overlay.pdb</ProgramDatabaseFile>
       <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;dwmapi.lib;gdi32.lib;advapi32.lib;ole32.lib;oleaut32.lib;wbemuuid.lib;psapi.lib;version.lib;windowscodecs.lib;setupapi.lib;pdh.lib;PowrProf.lib;iphlpapi.lib;taskschd.lib;ws2_32.lib;$(ProjectDir)libs\lhwm\lhwm-cpp-wrapper.lib;$(ProjectDir)libs\lhwm\mscoree.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <GenerateManifest>false</GenerateManifest>
       <EnableUAC>false</EnableUAC>
     </Link>
   </ItemDefinitionGroup>
