@@ -24,6 +24,7 @@ public:
     bool ToggleQuickOption(LaptopPowerQuickOption option);
     bool IsComparisonRecording() const { return comparisonRecording_; }
 
+    void Init() override;
     void Update(FeatureContext& context) override;
     void DrawOverlay(const FeatureContext& context) override;
     size_t GetInlineOverlayMetrics(const FeatureContext& context,
@@ -65,7 +66,8 @@ private:
                          EstimateSource source,
                          unsigned long long now,
                          bool sampleDue,
-                         bool reset);
+                         bool reset,
+                         bool fastTransientResponse);
     static bool ValidLaptopPower(float value);
     static float KnownComponentsPower(const FeatureContext& context);
     void WriteDebugAvailability(const FeatureContext& context);

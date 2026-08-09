@@ -98,19 +98,54 @@ struct FusionEstimate {
     int confidence = 0;
 };
 
-// G815LR AC outlet calibration from time-aligned software-estimate / wall-meter
-// measurements collected on 2026-06-23. The second session uses a continuous
-// 250ms software timeline, sensor-snapshot age metadata and a measured 1.5s
-// alignment correction. Stable low/high clusters are fitted together; loading,
-// scene changes and shutdown transitions are excluded from calibration.
-constexpr float kG815OutletScale = 1.0218875f;
-constexpr float kG815OutletOffsetW = 25.8991f;
-constexpr float kG815OutletStableMaeW = 5.0f;
+// G815LR AC outlet calibration combines the 2026-06-23 stable-load fit with
+// 50 time-aligned wall-meter readings from the 2026-08-09 comparison session.
+// Transition samples are used to tune response speed, not to force one affine
+// line through sensors and a wall meter that have different physical latency.
+constexpr float kG815OutletScale = 1.02255f;
+constexpr float kG815OutletOffsetW = 24.38f;
+constexpr float kG815OutletStableMaeW = 5.1f;
+constexpr float kG815MediumTransitionW = 12.0f;
+constexpr float kG815FastTransitionW = 22.0f;
+constexpr float kG815MediumTransitionAlpha = 0.10f;
+constexpr float kG815FastTransitionAlpha = 0.70f;
 
 static float ApplyG815OutletCalibration(float internalEstimateW)
 {
     return internalEstimateW * kG815OutletScale + kG815OutletOffsetW;
 }
+
+static float EstimateSmoothingAlpha(float baseAlpha,
+                                    float rawValue,
+                                    float smoothedValue,
+                                    bool fastTransientResponse)
+{
+    float alpha = baseAlpha;
+    const float delta = std::fabs(rawValue - smoothedValue);
+    if (fastTransientResponse) {
+        if (delta >= kG815FastTransitionW)
+            alpha = (std::max)(alpha, kG815FastTransitionAlpha);
+        else if (delta >= kG815MediumTransitionW)
+            alpha = (std::max)(alpha, kG815MediumTransitionAlpha);
+        return alpha;
+    }
+
+    const float largeChangeW = (std::max)(18.0f, rawValue * 0.22f);
+    if (delta > largeChangeW)
+        alpha = (std::min)(0.65f, alpha * 1.35f);
+    return alpha;
+}
+
+#if defined(FPSOVERLAY_UI_QA)
+static bool RunG815PowerModelSelfTest()
+{
+    const float calibrated100W = ApplyG815OutletCalibration(100.0f);
+    return std::fabs(calibrated100W - 126.635f) < 0.01f &&
+           std::fabs(EstimateSmoothingAlpha(0.05f, 105.0f, 100.0f, true) - 0.05f) < 0.001f &&
+           std::fabs(EstimateSmoothingAlpha(0.05f, 115.0f, 100.0f, true) - 0.10f) < 0.001f &&
+           std::fabs(EstimateSmoothingAlpha(0.05f, 130.0f, 100.0f, true) - 0.70f) < 0.001f;
+}
+#endif
 
 static FusionEstimate BuildFusionEstimate(const FeatureContext& context)
 {
@@ -195,6 +230,14 @@ static FusionEstimate BuildFusionEstimate(const FeatureContext& context)
 }
 
 } // namespace
+
+void LaptopPowerFeature::Init()
+{
+#if defined(FPSOVERLAY_UI_QA)
+    if (!RunG815PowerModelSelfTest())
+        std::terminate();
+#endif
+}
 
 void LaptopPowerFeature::LoadSettings(const FeatureSettings& settings)
 {
@@ -338,7 +381,8 @@ float LaptopPowerFeature::SmoothEstimate(float rawValue,
                                          EstimateSource source,
                                          unsigned long long now,
                                          bool sampleDue,
-                                         bool reset)
+                                         bool reset,
+                                         bool fastTransientResponse)
 {
     if (!ValidLaptopPower(rawValue))
         return 0.0f;
@@ -361,12 +405,10 @@ float LaptopPowerFeature::SmoothEstimate(float rawValue,
         elapsedSeconds / (float)(std::max)(1, smoothSeconds_),
         0.05f, 1.0f);
 
-    // Large real load changes should remain responsive, while source changes
-    // and small sensor noise still transition over multiple samples.
-    const float delta = std::fabs(rawValue - smoothedPowerW_);
-    const float largeChangeW = (std::max)(18.0f, rawValue * 0.22f);
-    if (delta > largeChangeW)
-        alpha = (std::min)(0.65f, alpha * 1.35f);
+    // Preserve small-noise smoothing, but let the calibrated G815LR model follow
+    // real load transitions before the five-second filter creates visible lag.
+    alpha = EstimateSmoothingAlpha(
+        alpha, rawValue, smoothedPowerW_, fastTransientResponse);
     if (source != smoothedSource_)
         alpha = (std::min)(alpha, 0.50f);
 
@@ -742,9 +784,9 @@ void LaptopPowerFeature::Update(FeatureContext& context)
                      context.hasDisplayBrightness ? context.displayBrightnessPercent : 50.0f,
                      fusion.fanW, fusion.storageW, fusion.networkW, fusion.boardW,
                      fusion.conversionLossW,
-                     useG815OutletCalibration
-                         ? "；插座表校准 1.022× + 25.9W"
-                         : "",
+                      useG815OutletCalibration
+                          ? "；插座表校准 1.023× + 24.4W"
+                          : "",
                      context.acOnline ? "插电" : "电池",
                      calibration.offsetW, calibration.samples);
         }
@@ -800,7 +842,8 @@ void LaptopPowerFeature::Update(FeatureContext& context)
         context.automaticSystemPowerSource[0] = '\0';
     } else {
         const float smoothed = SmoothEstimate(
-            rawPowerW, rawSource, now, sampleDue, powerStateChanged);
+            rawPowerW, rawSource, now, sampleDue, powerStateChanged,
+            rawSource == EstimateSource::Fusion && useG815OutletCalibration);
         const float transitionGapW = std::fabs(rawPowerW - smoothed);
         const int transitionPenalty = (int)std::clamp(
             transitionGapW / 5.0f, 0.0f, 15.0f);
