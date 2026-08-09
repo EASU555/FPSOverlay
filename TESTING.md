@@ -1337,7 +1337,8 @@
 - [x] v1.10.64 Release 与 `FPSOVERLAY_UI_QA` 以 `/W4 /permissive- /Zi` 无警告编译通过。
 - [x] Release `FileVersion=1.10.64.0`，`ProductVersion=v1.10.64 (2026-08-09 16:42)`，SHA256 为 `35EB2F64EECF86B2ED068B71796CED8FC180ABE6B19CC7817AAC3B8D552AB61A`。
 - [x] 最终 QA 通过应用消息正常退出且退出码为 0；Codex 未启动 v1.10.64 正式 Release。
-- [ ] 发布目录、Windows ZIP、源码 ZIP 与 GitHub Release 完成同步核对。
+- [x] 发布目录根部 `overlay.exe`、版本化 EXE、Windows ZIP、发布目录源码 ZIP 与当前版本 `源代码.zip` 完成同步核对；旧日志、旧乱码 CSV 和目录未删除。
+- [ ] GitHub `main`、Windows Actions 与 v1.10.64 Release 完成同步核对。
 - [ ] 用户实机在游戏中打开设置中心，确认监测栏仍显示且处于游戏画面最上层。
 - [ ] 用户实机拖动监测栏后吸附到屏幕顶部，打开并关闭设置中心，确认顶部位置保持不变。
 - [ ] 用户实机在设置中心打开时休眠/唤醒，确认设置与监测栏仍各自正常恢复。
