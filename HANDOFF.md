@@ -4,8 +4,8 @@
 
 ## 当前交付状态
 
-- 当前版本：`v1.10.63`
-- 编译时间标识：`20260809-1603`
+- 当前版本：`v1.10.64`
+- 编译时间标识：`20260809-1642`
 - 项目根目录：`C:\Users\ROG\Desktop\FPSOverlay_完整项目`
 - 当前源码：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\源代码`
 - 当前发布程序：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\发布程序`
@@ -46,6 +46,7 @@
   - `overlay_v1.10.61_20260809-1414.exe`
   - `overlay_v1.10.62_20260809-1531.exe`
   - `overlay_v1.10.63_20260809-1603.exe`
+  - `overlay_v1.10.64_20260809-1642.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
   - `FPSOverlay-v1.10.52-windows-x64.zip`
@@ -72,8 +73,23 @@
   - `FPSOverlay-v1.10.62-source.zip`
   - `FPSOverlay-v1.10.63-windows-x64.zip`
   - `FPSOverlay-v1.10.63-source.zip`
-- 发布目录根部 `overlay.exe` 已同步为 `v1.10.63`。
-- 最近归档：`旧版本归档\2026-08-09_1550_v1.10.62_设置窗口桌面化前`
+  - `FPSOverlay-v1.10.64-windows-x64.zip`
+  - `FPSOverlay-v1.10.64-source.zip`
+- 发布目录根部 `overlay.exe` 已同步为 `v1.10.64`。
+- 最近归档：`旧版本归档\2026-08-09_1622_v1.10.63_独立设置窗口修复前`
+
+## v1.10.64 设置中心与监测栏独立窗口修复
+
+- 根因：v1.10.63 为获得原生标题栏和缩放能力，直接把全屏透明 Overlay 宿主 HWND 临时改成设置窗口；两种界面无法同时存在，因此打开设置中心必然替换监测栏。关闭设置后又只以 `ImGuiCond_Once` 恢复自定义坐标，宿主尺寸变化后可能停留在屏幕中间。
+- 设置中心改为独立 `FPSOverlay.LiveSettingsWindow` HWND，并使用独立 D3D11 设备、交换链、渲染目标及 ImGui 上下文；原 Overlay HWND、交换链和绘制循环不再切换窗口外壳。
+- 设置窗口保留 `WS_OVERLAPPEDWINDOW + WS_EX_APPWINDOW`、任务栏入口、原生标题栏、自由缩放、最小化、最大化、Snap Layout、Per-Monitor DPI 和窗口状态记忆。
+- 设置打开期间，Overlay 继续保持 `WS_POPUP`、`TOPMOST`、分层透明、工具窗口、无激活和鼠标穿透属性；打开、最小化、最大化、关闭和再次打开设置均不改变 Overlay HWND 或宿主矩形。
+- Overlay 坐标在非 Ctrl 拖动状态下每帧按保存值重新应用；保存的 `customY=0` 会可靠吸附到屏幕顶部，不再受设置窗口尺寸或状态影响。
+- 设置中心不再覆盖用户手动隐藏状态和视频全屏自动隐藏状态；ETW、传感器、Feature 和游戏会话更新路径保持运行。
+- QA 已验证双 HWND、`960×680` 自由缩放、最大化、设置最小化期间 Overlay 可见且位置不变、关闭重开、最大化状态恢复、Overlay `TOPMOST` 属性和退出码 0。
+- v1.10.64 Release 与 `FPSOVERLAY_UI_QA` 均以 `/W4 /permissive- /Zi` 无警告编译通过；正式 Release 未由 Codex 启动。
+- Release `FileVersion=1.10.64.0`，`ProductVersion=v1.10.64 (2026-08-09 16:42)`，SHA256：`35EB2F64EECF86B2ED068B71796CED8FC180ABE6B19CC7817AAC3B8D552AB61A`。
+- 未修改 `drawSeg()`、游戏加加、Steam、垂直或水平 Overlay 的指标顺序与绘制样式。
 
 ## v1.10.63 设置中心标准桌面窗口
 
