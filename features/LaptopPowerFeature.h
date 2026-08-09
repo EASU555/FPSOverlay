@@ -76,6 +76,7 @@ private:
     void ComparisonWriterMain();
     void ApplyCompletedBatteryPoll();
     void ScheduleBatteryPoll();
+    void BatteryPollWorkerMain();
 
     bool enabled_ = true;
     bool showOverlay_ = true;
@@ -121,6 +122,10 @@ private:
     std::atomic<bool> batteryPollInFlight_{false};
     std::atomic<bool> batteryIoAbandoned_{false};
     std::atomic<bool> shuttingDown_{false};
+    std::mutex batteryPollMutex_;
+    std::condition_variable batteryPollCv_;
+    bool batteryPollRequested_ = false;
+    bool batteryPollWorkerStarted_ = false;
     std::mutex batteryResultMutex_;
     BatteryRateResult pendingBatteryResult_;
     bool pendingBatteryResultReady_ = false;

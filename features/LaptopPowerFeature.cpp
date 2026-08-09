@@ -503,11 +503,6 @@ LaptopPowerFeature::BatteryRateResult LaptopPowerFeature::QueryWindowsBatteryRat
 
 void LaptopPowerFeature::ApplyCompletedBatteryPoll()
 {
-    if (!batteryPollInFlight_.load(std::memory_order_acquire) &&
-        batteryPollThread_.joinable()) {
-        batteryPollThread_.join();
-    }
-
     BatteryRateResult result;
     bool ready = false;
     {
@@ -533,27 +528,50 @@ void LaptopPowerFeature::ScheduleBatteryPoll()
 {
     if (shuttingDown_.load(std::memory_order_acquire))
         return;
-    if (batteryPollInFlight_.exchange(true, std::memory_order_acq_rel))
-        return;
-    if (batteryPollThread_.joinable())
-        batteryPollThread_.join();
 
-    try {
-        batteryPollThread_ = std::thread([this]() {
+    {
+        std::lock_guard<std::mutex> lock(batteryPollMutex_);
+        if (!batteryPollWorkerStarted_) {
             try {
-                const BatteryRateResult result = QueryWindowsBatteryRate();
-                if (!shuttingDown_.load(std::memory_order_acquire)) {
-                    std::lock_guard<std::mutex> lock(batteryResultMutex_);
-                    pendingBatteryResult_ = result;
-                    pendingBatteryResultReady_ = true;
-                }
+                batteryPollThread_ = std::thread(
+                    &LaptopPowerFeature::BatteryPollWorkerMain, this);
+                batteryPollWorkerStarted_ = true;
             } catch (...) {
+                return;
             }
-            batteryPollInFlight_.store(false, std::memory_order_release);
-        });
-    } catch (...) {
+        }
+        batteryPollRequested_ = true;
+    }
+    batteryPollCv_.notify_one();
+}
+
+void LaptopPowerFeature::BatteryPollWorkerMain()
+{
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(batteryPollMutex_);
+            batteryPollCv_.wait(lock, [this]() {
+                return batteryPollRequested_ ||
+                       shuttingDown_.load(std::memory_order_acquire);
+            });
+            if (shuttingDown_.load(std::memory_order_acquire))
+                break;
+            batteryPollRequested_ = false;
+            batteryPollInFlight_.store(true, std::memory_order_release);
+        }
+
+        try {
+            const BatteryRateResult result = QueryWindowsBatteryRate();
+            if (!shuttingDown_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(batteryResultMutex_);
+                pendingBatteryResult_ = result;
+                pendingBatteryResultReady_ = true;
+            }
+        } catch (...) {
+        }
         batteryPollInFlight_.store(false, std::memory_order_release);
     }
+    batteryPollInFlight_.store(false, std::memory_order_release);
 }
 
 void LaptopPowerFeature::Update(FeatureContext& context)
@@ -1115,6 +1133,7 @@ void LaptopPowerFeature::RecordComparisonSample(
 void LaptopPowerFeature::Shutdown()
 {
     shuttingDown_.store(true, std::memory_order_release);
+    batteryPollCv_.notify_all();
     StopComparisonRecording();
     if (batteryPollThread_.joinable())
         batteryPollThread_.join();

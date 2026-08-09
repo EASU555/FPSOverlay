@@ -1,11 +1,11 @@
 # FPSOverlay 接续开发交接
 
-更新时间：2026-08-07
+更新时间：2026-08-09
 
 ## 当前交付状态
 
-- 当前版本：`v1.10.60`
-- 编译时间标识：`20260807-1544`
+- 当前版本：`v1.10.61`
+- 编译时间标识：`20260809-1414`
 - 项目根目录：`C:\Users\ROG\Desktop\FPSOverlay_完整项目`
 - 当前源码：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\源代码`
 - 当前发布程序：`C:\Users\ROG\Desktop\FPSOverlay_完整项目\当前版本\发布程序`
@@ -43,6 +43,7 @@
   - `overlay_v1.10.58_20260804-1602.exe`
   - `overlay_v1.10.59_20260804-2028.exe`
   - `overlay_v1.10.60_20260807-1544.exe`
+  - `overlay_v1.10.61_20260809-1414.exe`
   - `FPSOverlay-v1.10.51-windows-x64.zip`
   - `FPSOverlay-v1.10.51-source.zip`
   - `FPSOverlay-v1.10.52-windows-x64.zip`
@@ -63,8 +64,25 @@
   - `FPSOverlay-v1.10.59-source.zip`
   - `FPSOverlay-v1.10.60-windows-x64.zip`
   - `FPSOverlay-v1.10.60-source.zip`
-- 发布目录根部 `overlay.exe` 已同步为 `v1.10.60`。
-- 最近归档：`旧版本归档\2026-08-07_1541_v1.10.59_游戏报告异常FPS修复前`
+  - `FPSOverlay-v1.10.61-windows-x64.zip`
+  - `FPSOverlay-v1.10.61-source.zip`
+- 发布目录根部 `overlay.exe` 已同步为 `v1.10.61`。
+- 最近归档：`旧版本归档\2026-08-09_1304_v1.10.60_全面优化前`
+
+## v1.10.61 全面性能与报告准确性优化
+
+- Overlay 因“仅桌面显示”、视频全屏或手动隐藏而不可见时，主循环仍持续更新缓存传感器和 Feature；只跳过窗口放置与绘制，活动游戏报告不再出现隐藏期间的采样空洞。
+- 会话暂停时长只接受 `WM_POWERBROADCAST` 的真实休眠/唤醒事件；普通卡顿、窗口隐藏或长帧不再被误当作休眠从游玩时长中扣除。
+- 有效采样与功耗覆盖率改为按相邻有效样本的实际时间段累计；无效功耗会切断梯形积分，避免跨越数据空洞继续计算用电量。
+- ETW 发布带 PID、来源和分段号的累计帧时间直方图；报告跨目标重置和窗口切换合并整场有效增量，使用最慢 1% 帧的平均帧时间计算真正的完整会话 1% Low。新 CSV 保存 FPS 统计规则版本，旧 CSV 或帧时间不足时仍明确回退到逐秒样本算法。
+- 自动 ETW 游戏候选增加 2.5 秒新鲜度，过期 PID/FPS 不再参与游戏识别、Overlay FPS 或会话上下文。
+- 游戏顶层窗口 `EnumWindows` 从约 16ms 一次改为缓存并每 500ms 复核；前台进程身份合并为一次 `OpenProcess`，强游戏身份和 LHWM 慢状态均增加短期缓存。
+- LHWM 完整采样、功耗对比采样和 Windows 电池查询改用常驻后台工作线程；视频音频会话改为每秒扫描、进程树每 2 秒刷新，均不增加同步传感器查询。
+- 长会话 ImGui 曲线按可见像素桶保留最小/最大包络，悬停查找改为二分定位，避免 8 小时报告每帧提交数万条线段。
+- 构建脚本优先通过 `vswhere` 定位 MSVC，并增加 GitHub Windows Release/QA 构建工作流。
+- Release SHA256：`38ADE3E1927834235F263853639B1673B724D17523EA5E204A8E39F6E148351D`。
+- v1.10.61 Release 与 `FPSOVERLAY_UI_QA` 均以 `/W4 /permissive- /Zi` 无警告编译通过；QA 启动自检、隐藏、合成休眠/唤醒、恢复响应和优雅退出均通过，退出码为 0。正式 Release 未由 Codex 启动。
+- 未修改 `drawSeg()`、游戏加加、Steam、垂直或水平 Overlay 的指标顺序与绘制样式。
 
 ## v1.10.60 游戏报告异常 FPS 修复
 

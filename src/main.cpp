@@ -56,6 +56,7 @@
 #include <utility>
 #include <fstream>
 #include <filesystem>
+#include <functional>
 #include <string>
 
 #pragma comment(lib, "windowscodecs.lib")
@@ -1271,6 +1272,9 @@ static HWND          g_OverlayOwnerWindow = nullptr;
 static bool          g_OverlayHostRecoveryPending = false;
 static ULONGLONG     g_OverlayHostRecoveryRetryTick = 0;
 static bool          g_PowerResumePending = false;
+static std::atomic<ULONGLONG> g_PowerSuspendTick{0};
+static std::atomic<ULONGLONG> g_LastSuspendDurationMs{0};
+static std::atomic<unsigned long long> g_PowerResumeSequence{0};
 enum class PowerRecoveryStatus : int {
     Idle,
     Recovering,
@@ -1403,7 +1407,27 @@ static std::atomic<float> g_frameTimeOnePercentLowFps{0.0f};
 static std::atomic<unsigned long long> g_frameTimeSampleCount{0};
 static std::atomic<DWORD> g_frameTimeStatsProcessId{0};
 static std::atomic<unsigned long long> g_frameTimeResetGeneration{0};
+static constexpr double kFrameTimeBinWidthMs = 0.5;
+static constexpr size_t kFrameTimeBinCount = 2001;
+struct EtwFrameTimeStats {
+    double lastTimestamp = 0.0;
+    std::array<unsigned int, kFrameTimeBinCount> counts = {};
+    std::array<double, kFrameTimeBinCount> sumsMs = {};
+    unsigned long long totalSamples = 0;
+};
+struct PublishedFrameTimeHistogram {
+    DWORD processId = 0;
+    unsigned long long segment = 0;
+    unsigned long long totalSamples = 0;
+    unsigned int source = 0;
+    std::array<unsigned int, kFrameTimeBinCount> counts = {};
+    std::array<double, kFrameTimeBinCount> sumsMs = {};
+};
+static std::mutex g_frameTimeHistogramMutex;
+static PublishedFrameTimeHistogram g_frameTimeHistogram;
+static std::atomic<unsigned long long> g_frameTimeHistogramSequence{0};
 static std::atomic<float> g_autoGameFps{0.0f};
+static std::atomic<ULONGLONG> g_autoGameFpsSampleTick{0};
 static std::atomic<DWORD> g_targetPid{0};
 static std::atomic<DWORD> g_autoTargetPid{0};
 static DWORD              g_lastTargetPid = 0;    // to detect PID change
@@ -1420,6 +1444,48 @@ static float GetFreshGameFps(ULONGLONG maxAgeMs = 2500)
         return 0.0f;
     const float fps = g_gameFps.load(std::memory_order_relaxed);
     return std::isfinite(fps) && fps > 0.0f ? fps : 0.0f;
+}
+
+static bool GetFreshAutoGameCandidate(DWORD* processId, float* fps,
+                                      ULONGLONG maxAgeMs = 2500)
+{
+    if (processId)
+        *processId = 0;
+    if (fps)
+        *fps = 0.0f;
+
+    const ULONGLONG sampleTick =
+        g_autoGameFpsSampleTick.load(std::memory_order_acquire);
+    const ULONGLONG now = GetTickCount64();
+    if (sampleTick == 0 || now < sampleTick || now - sampleTick > maxAgeMs)
+        return false;
+
+    const DWORD candidatePid = g_autoTargetPid.load(std::memory_order_relaxed);
+    const float candidateFps = g_autoGameFps.load(std::memory_order_relaxed);
+    if (candidatePid == 0 || !std::isfinite(candidateFps) || candidateFps <= 0.0f)
+        return false;
+
+    if (processId)
+        *processId = candidatePid;
+    if (fps)
+        *fps = candidateFps;
+    return true;
+}
+
+static void PublishFrameTimeHistogram(
+    DWORD processId, unsigned long long segment,
+    unsigned int source, const EtwFrameTimeStats& stats)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_frameTimeHistogramMutex);
+        g_frameTimeHistogram.processId = processId;
+        g_frameTimeHistogram.segment = segment;
+        g_frameTimeHistogram.totalSamples = stats.totalSamples;
+        g_frameTimeHistogram.source = source;
+        g_frameTimeHistogram.counts = stats.counts;
+        g_frameTimeHistogram.sumsMs = stats.sumsMs;
+    }
+    g_frameTimeHistogramSequence.fetch_add(1, std::memory_order_release);
 }
 
 static void ResetGameFpsForTargetChange()
@@ -1557,6 +1623,16 @@ static std::atomic<bool> g_lhwmRescanRequested{false};
 static std::thread g_lhwmInitThread;
 static std::thread g_asyncLhwmPollThread;
 static std::thread g_comparisonPowerPollThread;
+static std::mutex g_asyncLhwmWorkerMutex;
+static std::condition_variable g_asyncLhwmWorkerCv;
+static std::function<void()> g_asyncLhwmWorkerJob;
+static bool g_asyncLhwmWorkerJobPending = false;
+static bool g_asyncLhwmWorkerStop = false;
+static std::mutex g_comparisonPowerWorkerMutex;
+static std::condition_variable g_comparisonPowerWorkerCv;
+static std::function<void()> g_comparisonPowerWorkerJob;
+static bool g_comparisonPowerWorkerJobPending = false;
+static bool g_comparisonPowerWorkerStop = false;
 static constexpr ULONGLONG kLhwmResumeCooldownMs = 15000;
 
 // CPU / GPU core clock options and live values (MHz) + sparkline history
@@ -2686,27 +2762,6 @@ static bool GetProcessExeName(DWORD pid, char* outName, size_t maxLen)
     return ok;
 }
 
-static bool GetProcessImagePath(DWORD pid, char* outPath, size_t maxLen)
-{
-    if (!outPath || maxLen == 0) return false;
-    outPath[0] = '\0';
-    if (pid == 0) return false;
-
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) return false;
-
-    std::vector<wchar_t> fullPathW(kExtendedPathCapacity, L'\0');
-    DWORD length = static_cast<DWORD>(fullPathW.size());
-    bool ok = false;
-    if (QueryFullProcessImageNameW(
-            hProc, 0, fullPathW.data(), &length)) {
-        WideToUtf8(fullPathW.data(), outPath, maxLen);
-        ok = outPath[0] != '\0';
-    }
-    CloseHandle(hProc);
-    return ok;
-}
-
 static std::string LowerAscii(const char* value)
 {
     std::string result = value ? value : "";
@@ -3016,32 +3071,70 @@ static bool IsProcessAlive(DWORD pid)
 static bool GetProcessIdentity(DWORD pid, char* exeName, size_t exeLen,
                                char* imagePath, size_t pathLen)
 {
-    bool requested = false;
-    bool ok = false;
-    if (exeName && exeLen > 0) {
-        requested = true;
+    const bool wantExeName = exeName && exeLen > 0;
+    const bool wantImagePath = imagePath && pathLen > 0;
+    if (wantExeName)
         exeName[0] = '\0';
-        ok = GetProcessExeName(pid, exeName, exeLen) || ok;
-    }
-    if (imagePath && pathLen > 0) {
-        requested = true;
+    if (wantImagePath)
         imagePath[0] = '\0';
-        ok = GetProcessImagePath(pid, imagePath, pathLen) || ok;
+    if ((!wantExeName && !wantImagePath) || pid == 0)
+        return false;
+
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process)
+        return false;
+
+    std::vector<wchar_t> fullPath(kExtendedPathCapacity, L'\0');
+    DWORD pathCharacters = static_cast<DWORD>(fullPath.size());
+    const bool queried = QueryFullProcessImageNameW(
+        process, 0, fullPath.data(), &pathCharacters) != FALSE;
+    CloseHandle(process);
+    if (!queried)
+        return false;
+
+    if (wantImagePath)
+        WideToUtf8(fullPath.data(), imagePath, pathLen);
+    if (wantExeName) {
+        const wchar_t* slash = wcsrchr(fullPath.data(), L'\\');
+        WideToUtf8(slash ? slash + 1 : fullPath.data(), exeName, exeLen);
     }
-    return requested ? ok : false;
+    return (!wantExeName || exeName[0] != '\0') &&
+           (!wantImagePath || imagePath[0] != '\0');
 }
 
 static bool IsStrongGameProcess(DWORD pid, char* exeOut = nullptr, size_t exeOutLen = 0)
 {
+    static DWORD s_cachedPid = 0;
+    static ULONGLONG s_cachedTick = 0;
+    static bool s_cachedResult = false;
+    static char s_cachedExeName[320] = {};
+    const ULONGLONG now = GetTickCount64();
+    if (pid != 0 && pid == s_cachedPid && s_cachedTick != 0 &&
+        now >= s_cachedTick && now - s_cachedTick < 2000ULL) {
+        if (exeOut && exeOutLen > 0)
+            snprintf(exeOut, exeOutLen, "%s", s_cachedExeName);
+        return s_cachedResult;
+    }
+
     char exeName[320] = {};
     char imagePath[1024] = {};
-    if (!GetProcessIdentity(pid, exeName, sizeof(exeName), imagePath, sizeof(imagePath)))
+    if (!GetProcessIdentity(pid, exeName, sizeof(exeName), imagePath, sizeof(imagePath))) {
+        s_cachedPid = pid;
+        s_cachedTick = now;
+        s_cachedResult = false;
+        s_cachedExeName[0] = '\0';
         return false;
+    }
     if (exeOut && exeOutLen > 0)
         snprintf(exeOut, exeOutLen, "%s", exeName);
-    if (IsKnownDesktopProcess(exeName) || IsIgnoredForegroundProcess(exeName))
-        return false;
-    return HasStrongGameIdentity(exeName, imagePath);
+    s_cachedPid = pid;
+    s_cachedTick = now;
+    snprintf(s_cachedExeName, sizeof(s_cachedExeName), "%s", exeName);
+    s_cachedResult =
+        !IsKnownDesktopProcess(exeName) &&
+        !IsIgnoredForegroundProcess(exeName) &&
+        HasStrongGameIdentity(exeName, imagePath);
+    return s_cachedResult;
 }
 
 static void RememberRecentGame(DWORD pid, const char* exeName)
@@ -3260,10 +3353,28 @@ static ForegroundSnapshot CaptureForegroundSnapshot()
     if (snapshot.pid == 0)
         return snapshot;
 
-    snapshot.hasIdentity = GetProcessIdentity(
-        snapshot.pid,
-        snapshot.exeName, sizeof(snapshot.exeName),
-        snapshot.imagePath, sizeof(snapshot.imagePath));
+    static DWORD s_cachedPid = 0;
+    static ULONGLONG s_cachedTick = 0;
+    static bool s_cachedIdentityValid = false;
+    static char s_cachedExeName[320] = {};
+    static char s_cachedImagePath[1024] = {};
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG cacheLifetimeMs = s_cachedIdentityValid ? 5000ULL : 1000ULL;
+    if (snapshot.pid != s_cachedPid || s_cachedTick == 0 ||
+        now < s_cachedTick || now - s_cachedTick >= cacheLifetimeMs) {
+        s_cachedPid = snapshot.pid;
+        s_cachedTick = now;
+        s_cachedIdentityValid = GetProcessIdentity(
+            snapshot.pid,
+            s_cachedExeName, sizeof(s_cachedExeName),
+            s_cachedImagePath, sizeof(s_cachedImagePath));
+    }
+    snapshot.hasIdentity = s_cachedIdentityValid;
+    if (snapshot.hasIdentity) {
+        snprintf(snapshot.exeName, sizeof(snapshot.exeName), "%s", s_cachedExeName);
+        snprintf(snapshot.imagePath, sizeof(snapshot.imagePath), "%s",
+                 s_cachedImagePath);
+    }
     snapshot.likelyGameWindow = snapshot.hasIdentity &&
         IsLikelyGameForegroundWindow(snapshot.window, snapshot.pid,
                                      snapshot.exeName);
@@ -3325,11 +3436,12 @@ static void UpdateDesktopVisibilityDecision(
         foreground.pid == g_targetPid.load(std::memory_order_relaxed)
             ? GetFreshGameFps()
             : 0.0f;
+    DWORD automaticPid = 0;
+    float automaticCandidateFps = 0.0f;
+    GetFreshAutoGameCandidate(&automaticPid, &automaticCandidateFps);
     const float automaticFps =
-        foreground.pid != 0 &&
-        foreground.pid == g_autoTargetPid.load(std::memory_order_relaxed)
-            ? g_autoGameFps.load(std::memory_order_relaxed)
-            : 0.0f;
+        foreground.pid != 0 && foreground.pid == automaticPid
+            ? automaticCandidateFps : 0.0f;
     const bool hasRenderEvidence =
         !knownDesktop && foreground.likelyGameWindow &&
         (strongGame || foreground.borderlessFullscreen) &&
@@ -6219,6 +6331,113 @@ static void StartLhwmInitializationThread()
     }
 }
 
+static void AsyncLhwmWorkerMain()
+{
+    for (;;) {
+        std::function<void()> job;
+        {
+            std::unique_lock<std::mutex> lock(g_asyncLhwmWorkerMutex);
+            g_asyncLhwmWorkerCv.wait(lock, []() {
+                return g_asyncLhwmWorkerStop || g_asyncLhwmWorkerJobPending;
+            });
+            if (g_asyncLhwmWorkerStop)
+                break;
+            job = std::move(g_asyncLhwmWorkerJob);
+            g_asyncLhwmWorkerJobPending = false;
+        }
+        try {
+            if (job)
+                job();
+        } catch (...) {
+        }
+        g_asyncLhwmPollInFlight.store(false, std::memory_order_release);
+    }
+    g_asyncLhwmPollInFlight.store(false, std::memory_order_release);
+}
+
+static void ComparisonPowerWorkerMain()
+{
+    for (;;) {
+        std::function<void()> job;
+        {
+            std::unique_lock<std::mutex> lock(g_comparisonPowerWorkerMutex);
+            g_comparisonPowerWorkerCv.wait(lock, []() {
+                return g_comparisonPowerWorkerStop ||
+                       g_comparisonPowerWorkerJobPending;
+            });
+            if (g_comparisonPowerWorkerStop)
+                break;
+            job = std::move(g_comparisonPowerWorkerJob);
+            g_comparisonPowerWorkerJobPending = false;
+        }
+        try {
+            if (job)
+                job();
+        } catch (...) {
+        }
+        g_comparisonPowerPollInFlight.store(false, std::memory_order_release);
+    }
+    g_comparisonPowerPollInFlight.store(false, std::memory_order_release);
+}
+
+static bool QueueAsyncLhwmWorkerJob(std::function<void()> job)
+{
+    std::lock_guard<std::mutex> lock(g_asyncLhwmWorkerMutex);
+    if (g_asyncLhwmWorkerStop)
+        return false;
+    if (!g_asyncLhwmPollThread.joinable()) {
+        try {
+            g_asyncLhwmPollThread = std::thread(AsyncLhwmWorkerMain);
+        } catch (...) {
+            return false;
+        }
+    }
+    g_asyncLhwmWorkerJob = std::move(job);
+    g_asyncLhwmWorkerJobPending = true;
+    g_asyncLhwmWorkerCv.notify_one();
+    return true;
+}
+
+static bool QueueComparisonPowerWorkerJob(std::function<void()> job)
+{
+    std::lock_guard<std::mutex> lock(g_comparisonPowerWorkerMutex);
+    if (g_comparisonPowerWorkerStop)
+        return false;
+    if (!g_comparisonPowerPollThread.joinable()) {
+        try {
+            g_comparisonPowerPollThread = std::thread(ComparisonPowerWorkerMain);
+        } catch (...) {
+            return false;
+        }
+    }
+    g_comparisonPowerWorkerJob = std::move(job);
+    g_comparisonPowerWorkerJobPending = true;
+    g_comparisonPowerWorkerCv.notify_one();
+    return true;
+}
+
+static void StopLhwmPollWorkers()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_asyncLhwmWorkerMutex);
+        g_asyncLhwmWorkerStop = true;
+        g_asyncLhwmWorkerJobPending = false;
+        g_asyncLhwmWorkerJob = {};
+    }
+    g_asyncLhwmWorkerCv.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(g_comparisonPowerWorkerMutex);
+        g_comparisonPowerWorkerStop = true;
+        g_comparisonPowerWorkerJobPending = false;
+        g_comparisonPowerWorkerJob = {};
+    }
+    g_comparisonPowerWorkerCv.notify_all();
+    if (g_asyncLhwmPollThread.joinable())
+        g_asyncLhwmPollThread.join();
+    if (g_comparisonPowerPollThread.joinable())
+        g_comparisonPowerPollThread.join();
+}
+
 static void ScheduleAsyncLHWMStatsPoll()
 {
     if (!g_lhwmAvailable || !LhwmReadsAllowed() ||
@@ -6279,10 +6498,7 @@ static void ScheduleAsyncLHWMStatsPoll()
         networkLoadPaths = g_lhwmNetworkLoadPaths;
     }
 
-    if (g_asyncLhwmPollThread.joinable())
-        g_asyncLhwmPollThread.join();
-    try {
-        g_asyncLhwmPollThread = std::thread([
+    const bool queued = QueueAsyncLhwmWorkerJob([
         cpuTempPath,
         gpuTempPath,
         gpuLoadPath,
@@ -6412,11 +6628,10 @@ static void ScheduleAsyncLHWMStatsPoll()
 
         if (SUCCEEDED(comResult))
             CoUninitialize();
+    });
+    if (!queued) {
         g_asyncLhwmPollInFlight.store(false, std::memory_order_release);
-        });
-    } catch (...) {
-        g_asyncLhwmPollInFlight.store(false, std::memory_order_release);
-        LogLine("LibreHardwareMonitor poll thread creation failed");
+        LogLine("LibreHardwareMonitor poll worker unavailable");
     }
 }
 
@@ -6516,10 +6731,7 @@ static void ScheduleComparisonPowerPoll()
         gpuFanPath = g_lhwmGpuFanPath;
     }
 
-    if (g_comparisonPowerPollThread.joinable())
-        g_comparisonPowerPollThread.join();
-    try {
-        g_comparisonPowerPollThread = std::thread([
+    const bool queued = QueueComparisonPowerWorkerJob([
         cpuPowerPath,
         cpuMemoryPowerPath,
         cpuPlatformPowerPath,
@@ -6569,11 +6781,10 @@ static void ScheduleComparisonPowerPoll()
         }
         if (SUCCEEDED(comResult))
             CoUninitialize();
+    });
+    if (!queued) {
         g_comparisonPowerPollInFlight.store(false, std::memory_order_release);
-        });
-    } catch (...) {
-        g_comparisonPowerPollInFlight.store(false, std::memory_order_release);
-        LogLine("Comparison power poll thread creation failed");
+        LogLine("Comparison power poll worker unavailable");
     }
 }
 
@@ -6754,10 +6965,6 @@ static void ProcessLhwmRescanRequest()
 
     if (!g_lhwmRescanRequested.exchange(false, std::memory_order_acq_rel))
         return;
-    if (g_asyncLhwmPollThread.joinable())
-        g_asyncLhwmPollThread.join();
-    if (g_comparisonPowerPollThread.joinable())
-        g_comparisonPowerPollThread.join();
     LogLine("LibreHardwareMonitor rescan started");
     StartLhwmInitializationThread();
 }
@@ -6990,7 +7197,8 @@ static bool CopyDiagnosticSummaryToClipboard()
     const unsigned long long sampleAge = sampleTick > 0
         ? GetTickCount64() - sampleTick : 0;
     const float fps = GetFreshGameFps();
-    const float autoFps = g_autoGameFps.load(std::memory_order_relaxed);
+    float autoFps = 0.0f;
+    GetFreshAutoGameCandidate(nullptr, &autoFps);
     const DWORD targetPid = g_targetPid.load(std::memory_order_relaxed);
 
     char summary[4096] = {};
@@ -7050,6 +7258,29 @@ static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float
         ctx.frameTimeSampleCount >= 30 &&
         std::isfinite(ctx.frameTimeOnePercentLowFps) &&
         ctx.frameTimeOnePercentLowFps > 0.0f;
+    static PublishedFrameTimeHistogram s_frameTimeHistogramCache;
+    static unsigned long long s_frameTimeHistogramSequence = 0;
+    const unsigned long long publishedHistogramSequence =
+        g_frameTimeHistogramSequence.load(std::memory_order_acquire);
+    if (publishedHistogramSequence != 0 &&
+        publishedHistogramSequence != s_frameTimeHistogramSequence) {
+        std::lock_guard<std::mutex> lock(g_frameTimeHistogramMutex);
+        s_frameTimeHistogramCache = g_frameTimeHistogram;
+        s_frameTimeHistogramSequence =
+            g_frameTimeHistogramSequence.load(std::memory_order_acquire);
+    }
+    if (s_frameTimeHistogramSequence != 0) {
+        ctx.frameTimeHistogramCounts = s_frameTimeHistogramCache.counts.data();
+        ctx.frameTimeHistogramSumsMs = s_frameTimeHistogramCache.sumsMs.data();
+        ctx.frameTimeHistogramBinCount = s_frameTimeHistogramCache.counts.size();
+        ctx.frameTimeHistogramBinWidthMs = kFrameTimeBinWidthMs;
+        ctx.frameTimeHistogramSequence = s_frameTimeHistogramSequence;
+        ctx.frameTimeHistogramSegment = s_frameTimeHistogramCache.segment;
+        ctx.frameTimeHistogramTotalSamples =
+            s_frameTimeHistogramCache.totalSamples;
+        ctx.frameTimeHistogramSource = s_frameTimeHistogramCache.source;
+        ctx.frameTimeHistogramProcessId = s_frameTimeHistogramCache.processId;
+    }
 
     ctx.cpuUsage = cpuUsage;
     ctx.cpuTempC = g_cpuTemp;
@@ -7068,15 +7299,28 @@ static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float
     ctx.hasCpuMemoryPower = ValidLaptopPowerValue(g_cpuMemoryPower);
     ctx.cpuPlatformPowerW = g_cpuPlatformPower;
     ctx.hasCpuPlatformPower = ValidLaptopPowerValue(g_cpuPlatformPower);
-    {
+    static ULONGLONG s_lastLhwmContextStateTick = 0;
+    static bool s_cachedHasGpuUsage = false;
+    static bool s_cachedGpuPowerIsDiscrete = false;
+    static int s_cachedDiskCount = 0;
+    static char s_cachedGpuName[256] = {};
+    const ULONGLONG contextNow = GetTickCount64();
+    if (s_lastLhwmContextStateTick == 0 ||
+        contextNow < s_lastLhwmContextStateTick ||
+        contextNow - s_lastLhwmContextStateTick >= 1000ULL) {
+        s_lastLhwmContextStateTick = contextNow;
         std::lock_guard<std::mutex> lock(g_lhwmStateMutex);
-        ctx.hasGpuUsage = !g_lhwmGpuLoadPath.empty();
-        ctx.gpuPowerIsDiscrete =
+        s_cachedHasGpuUsage = !g_lhwmGpuLoadPath.empty();
+        s_cachedGpuPowerIsDiscrete =
             g_lhwmGpuPowerPath.find("/gpu-nvidia/") != std::string::npos ||
             g_lhwmGpuPowerPath.find("/gpu-amd/") != std::string::npos;
-        ctx.diskCount = static_cast<int>(g_lhwmDiskActivityPaths.size());
-        snprintf(ctx.gpuName, sizeof(ctx.gpuName), "%s", g_gpuName);
+        s_cachedDiskCount = static_cast<int>(g_lhwmDiskActivityPaths.size());
+        snprintf(s_cachedGpuName, sizeof(s_cachedGpuName), "%s", g_gpuName);
     }
+    ctx.hasGpuUsage = s_cachedHasGpuUsage;
+    ctx.gpuPowerIsDiscrete = s_cachedGpuPowerIsDiscrete;
+    ctx.diskCount = s_cachedDiskCount;
+    snprintf(ctx.gpuName, sizeof(ctx.gpuName), "%s", s_cachedGpuName);
     ctx.powerSensorSampleSequence =
         g_comparisonPowerSampleSequence.load(std::memory_order_acquire);
     const unsigned long long powerSampleTick =
@@ -7124,10 +7368,8 @@ static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float
     snprintf(ctx.gameProcessName, sizeof(ctx.gameProcessName), "%s", g_targetProcessName);
     snprintf(ctx.cpuName, sizeof(ctx.cpuName), "%s", g_cpuName);
     ctx.gameProcessId = g_targetPid.load(std::memory_order_relaxed);
-    ctx.etwGameProcessId = g_autoTargetPid.load(std::memory_order_relaxed);
-    ctx.etwGameFps = g_autoGameFps.load(std::memory_order_relaxed);
-    ctx.hasEtwGameFps = ctx.etwGameProcessId != 0 &&
-                        std::isfinite(ctx.etwGameFps) && ctx.etwGameFps > 0.0f;
+    ctx.hasEtwGameFps = GetFreshAutoGameCandidate(
+        &ctx.etwGameProcessId, &ctx.etwGameFps);
     ctx.gameSessionProcessIdToDiscard = g_DiscardExcludedGameSessionPid;
     ctx.gameProcessExcludedFromSession =
         g_DiscardExcludedGameSession ||
@@ -7139,8 +7381,20 @@ static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float
     g_DiscardExcludedGameSessionPid = 0;
     ctx.isInGame = g_ForegroundGameConfirmed;
 
-    SYSTEM_POWER_STATUS power = {};
-    if (GetSystemPowerStatus(&power)) {
+    static SYSTEM_POWER_STATUS s_cachedPowerStatus = {};
+    static ULONGLONG s_lastPowerStatusTick = 0;
+    static bool s_cachedPowerStatusValid = false;
+    if (s_lastPowerStatusTick == 0 || contextNow < s_lastPowerStatusTick ||
+        contextNow - s_lastPowerStatusTick >= 500ULL) {
+        s_lastPowerStatusTick = contextNow;
+        SYSTEM_POWER_STATUS refreshedPowerStatus = {};
+        if (GetSystemPowerStatus(&refreshedPowerStatus)) {
+            s_cachedPowerStatus = refreshedPowerStatus;
+            s_cachedPowerStatusValid = true;
+        }
+    }
+    if (s_cachedPowerStatusValid) {
+        const SYSTEM_POWER_STATUS& power = s_cachedPowerStatus;
         ctx.isOnAcPower = power.ACLineStatus == 1 || power.ACLineStatus == 255;
         ctx.acOnline = ctx.isOnAcPower;
         ctx.hasBatteryPercent =
@@ -7149,6 +7403,10 @@ static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float
             ctx.batteryPercent = std::clamp((int)power.BatteryLifePercent, 0, 100);
         ctx.batteryCharging = (power.BatteryFlag & 8) != 0;
     }
+    ctx.powerResumeSequence =
+        g_PowerResumeSequence.load(std::memory_order_acquire);
+    ctx.lastSuspendDurationMs =
+        g_LastSuspendDurationMs.load(std::memory_order_relaxed);
     ctx.isRogStrixG815LR = IsRogStrixG815LR();
     ctx.hasDisplayBrightness =
         QueryDisplayBrightnessPercent(ctx.acOnline, &ctx.displayBrightnessPercent);
@@ -7302,9 +7560,11 @@ static void UpdateAutoFpsCandidate(DWORD pid, bool isDxgiEvent, bool isD3D9Event
     if (bestPid != 0 && fps >= 20.0f) {
         g_autoTargetPid.store(bestPid, std::memory_order_relaxed);
         g_autoGameFps.store(fps, std::memory_order_relaxed);
+        g_autoGameFpsSampleTick.store(GetTickCount64(), std::memory_order_release);
     } else {
         g_autoTargetPid.store(0, std::memory_order_relaxed);
         g_autoGameFps.store(0.0f, std::memory_order_relaxed);
+        g_autoGameFpsSampleTick.store(0, std::memory_order_release);
     }
 
     for (auto& c : s_candidates)
@@ -7364,23 +7624,16 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
     static int   s_d3d9Count = 0;      // Count of D3D9 events
     static int   s_dxgKrnlCount = 0;   // Count of DxgKrnl-only events (Vulkan/OpenGL)
     static constexpr double kMaxEtwWindowSeconds = 2.5;
-    static constexpr double kFrameTimeBinWidthMs = 0.5;
-    static constexpr size_t kFrameTimeBinCount = 2001;
-    struct FrameTimeStats {
-        double lastTimestamp = 0.0;
-        std::array<unsigned int, kFrameTimeBinCount> counts = {};
-        std::array<double, kFrameTimeBinCount> sumsMs = {};
-        unsigned long long totalSamples = 0;
-    };
-    static FrameTimeStats s_dxgiFrameTimes;
-    static FrameTimeStats s_d3d9FrameTimes;
-    static FrameTimeStats s_dxgKrnlFrameTimes;
+    static EtwFrameTimeStats s_dxgiFrameTimes;
+    static EtwFrameTimeStats s_d3d9FrameTimes;
+    static EtwFrameTimeStats s_dxgKrnlFrameTimes;
     static unsigned long long s_seenResetGeneration = 0;
+    static unsigned long long s_frameTimeSegment = 1;
 
-    const auto resetFrameTimes = [](FrameTimeStats& stats) {
-        stats = FrameTimeStats{};
+    const auto resetFrameTimes = [](EtwFrameTimeStats& stats) {
+        stats = EtwFrameTimeStats{};
     };
-    const auto recordFrameTime = [ts](FrameTimeStats& stats) {
+    const auto recordFrameTime = [ts](EtwFrameTimeStats& stats) {
         if (stats.lastTimestamp > 0.0) {
             const double elapsedMs = (ts - stats.lastTimestamp) * 1000.0;
             if (elapsedMs > 0.0 && elapsedMs <= 1000.0) {
@@ -7394,7 +7647,9 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
         }
         stats.lastTimestamp = ts;
     };
-    const auto publishOnePercentLow = [pid](const FrameTimeStats& stats) {
+    const auto publishOnePercentLow = [pid](const EtwFrameTimeStats& stats,
+                                            unsigned int source) {
+        PublishFrameTimeHistogram(pid, s_frameTimeSegment, source, stats);
         if (stats.totalSamples < 30) {
             g_frameTimeOnePercentLowFps.store(0.0f, std::memory_order_relaxed);
             g_frameTimeSampleCount.store(stats.totalSamples,
@@ -7435,6 +7690,7 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
         g_frameTimeResetGeneration.load(std::memory_order_acquire);
     if (resetGeneration != s_seenResetGeneration) {
         s_seenResetGeneration = resetGeneration;
+        ++s_frameTimeSegment;
         s_lastPid = pid;
         s_dxgiCount = 0;
         s_d3d9Count = 0;
@@ -7451,6 +7707,7 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
 
     if (pid != s_lastPid) { 
         s_lastPid = pid; 
+        ++s_frameTimeSegment;
         s_dxgiCount = 0;
         s_d3d9Count = 0;
         s_dxgKrnlCount = 0;
@@ -7520,11 +7777,11 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
             g_gameFps.store((float)frameCount / (float)elapsed, std::memory_order_relaxed);
             g_gameFpsSampleTick.store(GetTickCount64(), std::memory_order_release);
             if (s_d3d9Count > 0)
-                publishOnePercentLow(s_d3d9FrameTimes);
+                publishOnePercentLow(s_d3d9FrameTimes, 1);
             else if (s_dxgiCount > 0)
-                publishOnePercentLow(s_dxgiFrameTimes);
+                publishOnePercentLow(s_dxgiFrameTimes, 2);
             else
-                publishOnePercentLow(s_dxgKrnlFrameTimes);
+                publishOnePercentLow(s_dxgKrnlFrameTimes, 3);
         } else {
             g_gameFps.store(0.0f, std::memory_order_relaxed);
             g_gameFpsSampleTick.store(0, std::memory_order_release);
@@ -7701,6 +7958,7 @@ static void StopEtwSession()
     g_frameTimeResetGeneration.fetch_add(1, std::memory_order_release);
     g_autoGameFps.store(0.0f);
     g_autoTargetPid.store(0);
+    g_autoGameFpsSampleTick.store(0, std::memory_order_release);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -8302,15 +8560,13 @@ static bool FindLargestVisibleWindowForPid(DWORD pid, HWND* outHwnd)
 }
 
 static bool ResolveOverlayHostRect(bool gameMonitor, HWND foreground,
-                                   DWORD targetPid, RECT* outRect)
+                                   HWND gameWindow, RECT* outRect)
 {
     if (!outRect)
         return false;
 
     if (gameMonitor) {
-        HWND gameWindow = nullptr;
-        if (FindLargestVisibleWindowForPid(targetPid, &gameWindow) &&
-            GetMonitorRectForWindow(gameWindow, outRect)) {
+        if (gameWindow && GetMonitorRectForWindow(gameWindow, outRect)) {
             return true;
         }
         if (foreground && foreground != g_hwnd &&
@@ -8359,6 +8615,7 @@ static void UpdateOverlayHostWindow(bool gameMonitor, HWND foreground,
     static bool s_lastGameMonitor = false;
     static DWORD s_lastTargetPid = 0;
     static HWND s_lastGameWindow = nullptr;
+    static ULONGLONG s_lastGameWindowSearchTick = 0;
 
     const ULONGLONG now = GetTickCount64();
     if (!force && now - s_lastPlacementTick < (gameMonitor ? 16ULL : 1500ULL))
@@ -8366,8 +8623,28 @@ static void UpdateOverlayHostWindow(bool gameMonitor, HWND foreground,
     s_lastPlacementTick = now;
 
     HWND gameWindow = nullptr;
-    if (gameMonitor)
-        FindLargestVisibleWindowForPid(targetPid, &gameWindow);
+    if (gameMonitor) {
+        DWORD cachedWindowPid = 0;
+        const bool cachedWindowValid =
+            s_lastGameWindow && IsWindow(s_lastGameWindow) &&
+            IsWindowVisible(s_lastGameWindow) &&
+            GetWindowThreadProcessId(s_lastGameWindow, &cachedWindowPid) != 0 &&
+            cachedWindowPid == targetPid;
+        const bool cachedWindowBecameInvalid =
+            s_lastGameWindow != nullptr && !cachedWindowValid;
+        const bool targetChanged = targetPid != s_lastTargetPid;
+        const bool rescanWindow =
+            force || targetChanged || cachedWindowBecameInvalid ||
+            s_lastGameWindowSearchTick == 0 ||
+            now < s_lastGameWindowSearchTick ||
+            now - s_lastGameWindowSearchTick >= 500ULL;
+        if (rescanWindow) {
+            FindLargestVisibleWindowForPid(targetPid, &gameWindow);
+            s_lastGameWindowSearchTick = now;
+        } else {
+            gameWindow = s_lastGameWindow;
+        }
+    }
 
     RECT host = {};
     if (gameWindow && gameMonitor) {
@@ -8375,7 +8652,7 @@ static void UpdateOverlayHostWindow(bool gameMonitor, HWND foreground,
             gameWindow = nullptr;
     }
     if (!gameWindow &&
-        !ResolveOverlayHostRect(gameMonitor, foreground, targetPid, &host))
+        !ResolveOverlayHostRect(gameMonitor, foreground, gameWindow, &host))
         return;
 
     const bool targetWindowChanged =
@@ -9957,15 +10234,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             g_Config.startWithWindows ? 1 : 0,
             g_Config.layoutStyle, g_Config.overlayScale);
 #if defined(FPSOVERLAY_UI_QA)
-    if (!RunGameRecognitionExclusionSelfTest() ||
-        !IsKnownDesktopProcess("GameGuard.des (nProtect GameGuard Launcher)") ||
-        !IsKnownDesktopProcess("ACE-Helper.exe") ||
-        !IsKnownDesktopProcess("EasyAntiCheat_EOS.exe") ||
-        !IsKnownDesktopProcess("obs64.exe") ||
-        !IsKnownDesktopProcess("wallpaperui.exe") ||
-        IsKnownDesktopProcess("helldivers2.exe (HELLDIVERS 2)") ||
-        !HasStrongGameIdentity("shadPS4.exe", "C:\\Emulators\\shadPS4.exe") ||
-        !RunEtwAccumulatorSelfTest()) {
+    const bool recognitionSelfTest = RunGameRecognitionExclusionSelfTest();
+    const bool desktopIdentitySelfTest =
+        IsKnownDesktopProcess("GameGuard.des (nProtect GameGuard Launcher)") &&
+        IsKnownDesktopProcess("ACE-Helper.exe") &&
+        IsKnownDesktopProcess("EasyAntiCheat_EOS.exe") &&
+        IsKnownDesktopProcess("obs64.exe") &&
+        IsKnownDesktopProcess("wallpaperui.exe") &&
+        !IsKnownDesktopProcess("helldivers2.exe (HELLDIVERS 2)") &&
+        HasStrongGameIdentity("shadPS4.exe", "C:\\Emulators\\shadPS4.exe");
+    const bool etwAccumulatorSelfTest = RunEtwAccumulatorSelfTest();
+    LogLine("QA startup self-tests: recognition=%d identity=%d etw=%d",
+            recognitionSelfTest ? 1 : 0,
+            desktopIdentitySelfTest ? 1 : 0,
+            etwAccumulatorSelfTest ? 1 : 0);
+    if (!recognitionSelfTest || !desktopIdentitySelfTest ||
+        !etwAccumulatorSelfTest) {
         std::terminate();
     }
 #endif
@@ -10709,8 +10993,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                     }
                 }
 
-                const DWORD autoPid = g_autoTargetPid.load(std::memory_order_relaxed);
-                const float autoFps = g_autoGameFps.load(std::memory_order_relaxed);
+                DWORD autoPid = 0;
+                float autoFps = 0.0f;
+                GetFreshAutoGameCandidate(&autoPid, &autoFps);
                 char autoExe[320] = {};
                 bool autoStrongGame = false;
                 if (!foregroundBlocksGameTarget && autoPid != 0 && autoFps >= 12.0f) {
@@ -10883,40 +11168,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
 
             if (g_ShowLiveSettings && !g_OvlVisible)
                 g_OvlVisible = true;
-            const bool effectiveOverlayVisible =
-                g_OvlVisible && (!g_FullscreenAutoHidden || g_ShowLiveSettings);
-
-            // ── Show/Hide window based on effective visibility ──
             static bool wasVisible = true;
-            bool visibilityChanged = false;
-            if (effectiveOverlayVisible != wasVisible) {
-                ShowWindow(g_hwnd, effectiveOverlayVisible ? SW_SHOWNA : SW_HIDE);
-                wasVisible = effectiveOverlayVisible;
-                visibilityChanged = true;
-            }
-
-            if (!effectiveOverlayVisible && !g_ShowLiveSettings) {
-                // Foreground recognition and ETW stay active above this point,
-                // so a game can restore the overlay even after an app was hidden.
-                MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                continue;
-            }
-
-            if (!g_ShowLiveSettings) {
-                HWND placementFg = GetForegroundWindow();
-                const DWORD placementTargetPid =
-                    g_targetPid.load(std::memory_order_relaxed);
-                const bool gameMonitor =
-                    g_GameOverlayDisplayActive ||
-                    g_DesktopVisibilityState == DESKTOP_VISIBILITY_GAME;
-                UpdateOverlayHostWindow(gameMonitor, placementFg,
-                                        placementTargetPid, visibilityChanged);
-            }
 
             // ── Periodic metrics (once/sec) ──
             // Skip ALL stats reading while dragging for maximum smoothness
             static float cachedRamUsed = 0, cachedRamTotal = 1;
             auto now = Clock::now();
+
+            if (g_isDragging &&
+                (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+                g_isDragging = false;
+            }
 
             if (!g_isDragging) {
                 const bool powerComparisonRecording =
@@ -11024,8 +11286,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             // ── Game FPS (from ETW) ──
             float gameFps = GetFreshGameFps();
             if (gameFps <= 0.0f) {
-                const float autoFps = g_autoGameFps.load(std::memory_order_relaxed);
-                const DWORD autoPid = g_autoTargetPid.load(std::memory_order_relaxed);
+                DWORD autoPid = 0;
+                float autoFps = 0.0f;
+                GetFreshAutoGameCandidate(&autoPid, &autoFps);
                 const DWORD selectedPid =
                     g_targetPid.load(std::memory_order_relaxed);
                 if (autoFps > 0.0f && autoPid != 0 && autoPid == selectedPid) {
@@ -11049,6 +11312,34 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             LogPowerModelSnapshot(g_FeatureContext);
             if (g_FeatureContext.hasOverlayVisibilityRequest) {
                 g_OvlVisible = g_FeatureContext.requestOverlayVisible;
+            }
+
+            // Monitoring and Feature updates above must continue while the
+            // transparent window is hidden. Only skip window placement and
+            // rendering so active game reports retain a complete timeline.
+            const bool effectiveOverlayVisible =
+                g_OvlVisible && (!g_FullscreenAutoHidden || g_ShowLiveSettings);
+            bool visibilityChanged = false;
+            if (effectiveOverlayVisible != wasVisible) {
+                ShowWindow(g_hwnd, effectiveOverlayVisible ? SW_SHOWNA : SW_HIDE);
+                wasVisible = effectiveOverlayVisible;
+                visibilityChanged = true;
+            }
+            if (!effectiveOverlayVisible && !g_ShowLiveSettings) {
+                MsgWaitForMultipleObjectsEx(
+                    0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                continue;
+            }
+
+            if (!g_ShowLiveSettings) {
+                HWND placementFg = GetForegroundWindow();
+                const DWORD placementTargetPid =
+                    g_targetPid.load(std::memory_order_relaxed);
+                const bool gameMonitor =
+                    g_GameOverlayDisplayActive ||
+                    g_DesktopVisibilityState == DESKTOP_VISIBILITY_GAME;
+                UpdateOverlayHostWindow(gameMonitor, placementFg,
+                                        placementTargetPid, visibilityChanged);
             }
 
             POINT cursorPt; GetCursorPos(&cursorPt);
@@ -12340,10 +12631,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
     g_lhwmReadsPaused.store(true, std::memory_order_release);
     if (g_lhwmInitThread.joinable())
         g_lhwmInitThread.join();
-    if (g_asyncLhwmPollThread.joinable())
-        g_asyncLhwmPollThread.join();
-    if (g_comparisonPowerPollThread.joinable())
-        g_comparisonPowerPollThread.join();
+    StopLhwmPollWorkers();
     StopWmiCpuWorker();
     ShutdownWindowsPowerCounters();
     StopEtwSession();
@@ -12381,11 +12669,21 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     case WM_POWERBROADCAST:
         if (wParam == PBT_APMSUSPEND) {
+            g_PowerSuspendTick.store(GetTickCount64(), std::memory_order_release);
             PauseLhwmReadsForSuspend();
             DetachOverlayOwnerWindow("power suspend");
         } else if (wParam == PBT_APMRESUMEAUTOMATIC ||
                    wParam == PBT_APMRESUMECRITICAL ||
                    wParam == PBT_APMRESUMESUSPEND) {
+            const ULONGLONG suspendTick =
+                g_PowerSuspendTick.exchange(0, std::memory_order_acq_rel);
+            if (suspendTick != 0) {
+                const ULONGLONG now = GetTickCount64();
+                g_LastSuspendDurationMs.store(
+                    now >= suspendTick ? now - suspendTick : 0,
+                    std::memory_order_relaxed);
+                g_PowerResumeSequence.fetch_add(1, std::memory_order_release);
+            }
             g_PowerResumePending = true;
         }
         return 0;

@@ -40,6 +40,7 @@ constexpr ULONGLONG kLongUpdateGapMs = 10000;
 constexpr ULONGLONG kSampleIntervalMs = 1000;
 constexpr double kAutoOpenDurationSeconds = 30.0;
 constexpr double kFpsStatisticsWarmupSeconds = 30.0;
+constexpr double kMaximumCoveredSampleGapSeconds = 1.5;
 constexpr float kMinimumReportFps = 5.0f;
 constexpr float kMaximumReportFps = 1000.0f;
 constexpr size_t kMaxSamples = 8u * 60u * 60u;
@@ -48,6 +49,8 @@ constexpr size_t kMaxHistoryFilesInspected = 10000;
 constexpr uintmax_t kMaxHistoryFileBytes = 16u * 1024u * 1024u;
 constexpr size_t kMaxCsvLineBytes = 64u * 1024u;
 constexpr size_t kFpsHistogramBins = 10001;
+constexpr size_t kFrameTimeHistogramBins = 2001;
+constexpr unsigned int kFpsStatisticsVersion = 2;
 
 enum class MetricId {
     Fps,
@@ -121,20 +124,37 @@ struct SessionData {
     double statisticSums[static_cast<size_t>(MetricId::Count)] = {};
     size_t totalSampleCount = 0;
     size_t retainedSampleStride = 1;
+    unsigned int fpsStatisticsVersion = 0;
     size_t validPowerSampleCount = 0;
     bool statisticsAuthoritative = false;
     bool hasAnyValidSample = false;
     double firstValidSampleElapsed = 0.0;
     double lastValidSampleElapsed = 0.0;
+    bool hasPreviousTimelineSample = false;
+    bool previousTimelineSampleValid = false;
+    bool previousTimelinePowerValid = false;
+    double previousTimelineElapsed = 0.0;
+    double powerCoveredDurationSeconds = 0.0;
     bool hasPreviousPowerSample = false;
     double previousPowerElapsed = 0.0;
     float previousPowerW = 0.0f;
     bool previousPowerEstimated = false;
     std::array<uint32_t, kFpsHistogramBins> fpsHistogramCounts = {};
     std::array<double, kFpsHistogramBins> fpsHistogramSums = {};
+    std::array<unsigned long long, kFrameTimeHistogramBins>
+        frameTimeHistogramCounts = {};
+    std::array<double, kFrameTimeHistogramBins> frameTimeHistogramSumsMs = {};
+    std::array<unsigned int, kFrameTimeHistogramBins> frameTimeSourceCounts = {};
+    std::array<double, kFrameTimeHistogramBins> frameTimeSourceSumsMs = {};
+    unsigned long long frameTimeSourceSequence = 0;
+    unsigned long long frameTimeSourceSegment = 0;
+    unsigned long long frameTimeSourceTotalSamples = 0;
+    unsigned int frameTimeSource = 0;
+    double frameTimeBinWidthMs = 0.0;
     double onePercentLowFps = 0.0;
     bool hasOnePercentLowFps = false;
     bool onePercentLowFromFrameTimes = false;
+    bool onePercentLowFullSession = false;
     unsigned long long onePercentLowFrameSamples = 0;
     double energyWh = 0.0;
     bool energyIncludesEstimate = false;
@@ -559,6 +579,7 @@ void RecalculateFpsStatistics(SessionData& session)
     session.onePercentLowFps = CalculateOnePercentLow(
         session.samples, session.hasOnePercentLowFps);
     session.onePercentLowFromFrameTimes = false;
+    session.onePercentLowFullSession = false;
     session.onePercentLowFrameSamples =
         session.statistics[static_cast<size_t>(MetricId::Fps)].validSamples;
 }
@@ -571,6 +592,109 @@ bool SampleHasAnyValidValue(const GameSessionSample& sample)
            sample.ramUsagePercentValid || sample.ramUsedGbValid ||
            sample.vramUsagePercentValid || sample.vramUsedGbValid ||
            sample.systemPowerValid;
+}
+
+void MergeFrameTimeHistogram(SessionData& session,
+                             const FeatureContext& context,
+                             double elapsedSeconds)
+{
+    if (context.frameTimeHistogramSequence == 0 ||
+        context.frameTimeHistogramSequence == session.frameTimeSourceSequence) {
+        return;
+    }
+
+    session.frameTimeSourceSequence = context.frameTimeHistogramSequence;
+    if (context.frameTimeHistogramProcessId != session.processId ||
+        context.frameTimeHistogramCounts == nullptr ||
+        context.frameTimeHistogramSumsMs == nullptr ||
+        context.frameTimeHistogramBinCount != kFrameTimeHistogramBins ||
+        !std::isfinite(context.frameTimeHistogramBinWidthMs) ||
+        context.frameTimeHistogramBinWidthMs <= 0.0) {
+        return;
+    }
+
+    bool resetBaseline =
+        session.frameTimeSourceSegment == 0 ||
+        session.frameTimeSourceSegment != context.frameTimeHistogramSegment ||
+        session.frameTimeSource != context.frameTimeHistogramSource ||
+        session.frameTimeSourceTotalSamples >
+            context.frameTimeHistogramTotalSamples ||
+        session.frameTimeBinWidthMs != context.frameTimeHistogramBinWidthMs;
+    if (!resetBaseline) {
+        for (size_t index = 0; index < kFrameTimeHistogramBins; ++index) {
+            if (context.frameTimeHistogramCounts[index] <
+                    session.frameTimeSourceCounts[index] ||
+                context.frameTimeHistogramSumsMs[index] + 0.000001 <
+                    session.frameTimeSourceSumsMs[index]) {
+                resetBaseline = true;
+                break;
+            }
+        }
+    }
+
+    if (!resetBaseline && elapsedSeconds > kFpsStatisticsWarmupSeconds) {
+        for (size_t index = 0; index < kFrameTimeHistogramBins; ++index) {
+            session.frameTimeHistogramCounts[index] +=
+                static_cast<unsigned long long>(
+                    context.frameTimeHistogramCounts[index] -
+                    session.frameTimeSourceCounts[index]);
+            session.frameTimeHistogramSumsMs[index] +=
+                context.frameTimeHistogramSumsMs[index] -
+                session.frameTimeSourceSumsMs[index];
+        }
+    }
+
+    std::copy_n(context.frameTimeHistogramCounts,
+                kFrameTimeHistogramBins,
+                session.frameTimeSourceCounts.begin());
+    std::copy_n(context.frameTimeHistogramSumsMs,
+                kFrameTimeHistogramBins,
+                session.frameTimeSourceSumsMs.begin());
+    session.frameTimeSourceSegment = context.frameTimeHistogramSegment;
+    session.frameTimeSourceTotalSamples = context.frameTimeHistogramTotalSamples;
+    session.frameTimeSource = context.frameTimeHistogramSource;
+    session.frameTimeBinWidthMs = context.frameTimeHistogramBinWidthMs;
+}
+
+bool CalculateFrameTimeOnePercentLow(SessionData& session)
+{
+    unsigned long long totalSamples = 0;
+    for (const unsigned long long count : session.frameTimeHistogramCounts)
+        totalSamples += count;
+    if (totalSamples < 30)
+        return false;
+
+    unsigned long long remaining = (std::max)(
+        1ULL, static_cast<unsigned long long>(
+                  std::ceil(static_cast<double>(totalSamples) * 0.01)));
+    const unsigned long long requested = remaining;
+    double slowFrameTimeSumMs = 0.0;
+    for (size_t reverse = kFrameTimeHistogramBins;
+         reverse > 0 && remaining > 0; --reverse) {
+        const size_t index = reverse - 1;
+        const unsigned long long count = session.frameTimeHistogramCounts[index];
+        if (count == 0)
+            continue;
+        const unsigned long long take = (std::min)(remaining, count);
+        slowFrameTimeSumMs += session.frameTimeHistogramSumsMs[index] *
+            static_cast<double>(take) / static_cast<double>(count);
+        remaining -= take;
+    }
+    if (remaining != 0 || slowFrameTimeSumMs <= 0.0)
+        return false;
+
+    const double averageSlowFrameTimeMs =
+        slowFrameTimeSumMs / static_cast<double>(requested);
+    const double lowFps = 1000.0 / averageSlowFrameTimeMs;
+    if (!std::isfinite(lowFps) || lowFps <= 0.0)
+        return false;
+
+    session.onePercentLowFps = lowFps;
+    session.hasOnePercentLowFps = true;
+    session.onePercentLowFromFrameTimes = true;
+    session.onePercentLowFullSession = true;
+    session.onePercentLowFrameSamples = totalSamples;
+    return true;
 }
 
 void AccumulateLiveSample(SessionData& session,
@@ -604,18 +728,38 @@ void AccumulateLiveSample(SessionData& session,
         session.fpsHistogramSums[bin] += sample.fps;
     }
 
-    if (SampleHasAnyValidValue(sample)) {
+    const bool anyValid = SampleHasAnyValidValue(sample);
+    if (session.hasPreviousTimelineSample) {
+        const double elapsed = sample.elapsedSeconds -
+                               session.previousTimelineElapsed;
+        if (elapsed > 0.0) {
+            const double covered = (std::min)(
+                elapsed, kMaximumCoveredSampleGapSeconds);
+            if (anyValid && session.previousTimelineSampleValid)
+                session.validSampleDurationSeconds += covered;
+            if (sample.systemPowerValid &&
+                session.previousTimelinePowerValid) {
+                session.powerCoveredDurationSeconds += covered;
+            }
+        }
+    }
+    session.hasPreviousTimelineSample = true;
+    session.previousTimelineSampleValid = anyValid;
+    session.previousTimelinePowerValid = sample.systemPowerValid;
+    session.previousTimelineElapsed = sample.elapsedSeconds;
+
+    if (anyValid) {
         if (!session.hasAnyValidSample) {
             session.hasAnyValidSample = true;
             session.firstValidSampleElapsed = sample.elapsedSeconds;
         }
         session.lastValidSampleElapsed = sample.elapsedSeconds;
-        session.validSampleDurationSeconds = (std::max)(
-            0.0, session.lastValidSampleElapsed - session.firstValidSampleElapsed);
     }
 
-    if (!sample.systemPowerValid)
+    if (!sample.systemPowerValid) {
+        session.hasPreviousPowerSample = false;
         return;
+    }
     ++session.validPowerSampleCount;
     session.energyIncludesEstimate =
         session.energyIncludesEstimate || sample.systemPowerEstimated;
@@ -638,14 +782,17 @@ void AccumulateLiveSample(SessionData& session,
 
 void FinalizeLiveStatistics(SessionData& session)
 {
-    size_t fpsSamples = 0;
-    for (const uint32_t count : session.fpsHistogramCounts)
-        fpsSamples += count;
     session.onePercentLowFps = 0.0;
     session.hasOnePercentLowFps = false;
     session.onePercentLowFromFrameTimes = false;
-    session.onePercentLowFrameSamples = fpsSamples;
-    if (fpsSamples > 0) {
+    session.onePercentLowFullSession = false;
+    session.onePercentLowFrameSamples = 0;
+    if (!CalculateFrameTimeOnePercentLow(session)) {
+        size_t fpsSamples = 0;
+        for (const uint32_t count : session.fpsHistogramCounts)
+            fpsSamples += count;
+        session.onePercentLowFrameSamples = fpsSamples;
+        if (fpsSamples > 0) {
         size_t remaining = (std::max)(
             static_cast<size_t>(1),
             static_cast<size_t>(std::ceil(static_cast<double>(fpsSamples) * 0.01)));
@@ -662,10 +809,12 @@ void FinalizeLiveStatistics(SessionData& session)
         }
         session.onePercentLowFps = sum / static_cast<double>(requested);
         session.hasOnePercentLowFps = true;
+        }
     }
-    session.powerCoveragePercent = session.totalSampleCount > 0
-        ? static_cast<double>(session.validPowerSampleCount) * 100.0 /
-            static_cast<double>(session.totalSampleCount)
+    session.powerCoveragePercent = session.durationSeconds > 0.0
+        ? std::clamp(session.powerCoveredDurationSeconds * 100.0 /
+                         session.durationSeconds,
+                     0.0, 100.0)
         : 0.0;
     session.statisticsAuthoritative = true;
 }
@@ -676,9 +825,11 @@ void CalculateSessionStatistics(SessionData& session)
     session.energyIncludesEstimate = false;
     session.powerCoveragePercent = 0.0;
     session.validSampleDurationSeconds = 0.0;
+    session.powerCoveredDurationSeconds = 0.0;
     session.onePercentLowFps = 0.0;
     session.hasOnePercentLowFps = false;
     session.onePercentLowFromFrameTimes = false;
+    session.onePercentLowFullSession = false;
     session.onePercentLowFrameSamples = 0;
     for (size_t index = 0; index < static_cast<size_t>(MetricId::Count); ++index) {
         session.statistics[index] = CalculateStatistics(
@@ -687,47 +838,46 @@ void CalculateSessionStatistics(SessionData& session)
     RecalculateFpsStatistics(session);
 
     size_t validPowerSamples = 0;
-    bool havePreviousPower = false;
-    const GameSessionSample* previousPower = nullptr;
+    const GameSessionSample* previous = nullptr;
     for (const GameSessionSample& sample : session.samples) {
-        if (!sample.systemPowerValid)
-            continue;
-        ++validPowerSamples;
-        session.energyIncludesEstimate =
-            session.energyIncludesEstimate || sample.systemPowerEstimated;
-        if (havePreviousPower && previousPower) {
-            const double elapsedSeconds = sample.elapsedSeconds - previousPower->elapsedSeconds;
-            if (elapsedSeconds > 0.0 && elapsedSeconds <= 3.0) {
-                session.energyWh +=
-                    (static_cast<double>(previousPower->systemPower) + sample.systemPower) *
-                    0.5 * elapsedSeconds / 3600.0;
-                if (previousPower->systemPowerEstimated || sample.systemPowerEstimated)
-                    session.energyIncludesEstimate = true;
+        if (sample.systemPowerValid) {
+            ++validPowerSamples;
+            session.energyIncludesEstimate =
+                session.energyIncludesEstimate || sample.systemPowerEstimated;
+        }
+        if (previous) {
+            const double elapsedSeconds =
+                sample.elapsedSeconds - previous->elapsedSeconds;
+            if (elapsedSeconds > 0.0) {
+                const double covered = (std::min)(
+                    elapsedSeconds, kMaximumCoveredSampleGapSeconds);
+                if (SampleHasAnyValidValue(*previous) &&
+                    SampleHasAnyValidValue(sample)) {
+                    session.validSampleDurationSeconds += covered;
+                }
+                if (previous->systemPowerValid && sample.systemPowerValid) {
+                    session.powerCoveredDurationSeconds += covered;
+                    if (elapsedSeconds <= 3.0) {
+                        session.energyWh +=
+                            (static_cast<double>(previous->systemPower) +
+                             sample.systemPower) *
+                            0.5 * elapsedSeconds / 3600.0;
+                        if (previous->systemPowerEstimated ||
+                            sample.systemPowerEstimated) {
+                            session.energyIncludesEstimate = true;
+                        }
+                    }
+                }
             }
         }
-        previousPower = &sample;
-        havePreviousPower = true;
+        previous = &sample;
     }
-    if (!session.samples.empty()) {
-        session.powerCoveragePercent =
-            static_cast<double>(validPowerSamples) * 100.0 /
-            static_cast<double>(session.samples.size());
+    if (session.durationSeconds > 0.0) {
+        session.powerCoveragePercent = std::clamp(
+            session.powerCoveredDurationSeconds * 100.0 /
+                session.durationSeconds,
+            0.0, 100.0);
     }
-
-    bool foundFirst = false;
-    double firstElapsed = 0.0;
-    double lastElapsed = 0.0;
-    for (const GameSessionSample& sample : session.samples) {
-        if (!SampleHasAnyValidValue(sample))
-            continue;
-        if (!foundFirst) {
-            firstElapsed = sample.elapsedSeconds;
-            foundFirst = true;
-        }
-        lastElapsed = sample.elapsedSeconds;
-    }
-    if (foundFirst)
-        session.validSampleDurationSeconds = (std::max)(0.0, lastElapsed - firstElapsed);
     session.totalSampleCount = session.samples.size();
     session.validPowerSampleCount = validPowerSamples;
     session.statisticsAuthoritative = true;
@@ -765,6 +915,12 @@ bool RunStatisticsSelfTest()
     for (const GameSessionSample& sample : session.samples)
         AccumulateLiveSample(liveSession, sample);
     FinalizeLiveStatistics(liveSession);
+    SessionData frameTimeSession;
+    frameTimeSession.frameTimeHistogramCounts[40] = 990;
+    frameTimeSession.frameTimeHistogramSumsMs[40] = 19800.0;
+    frameTimeSession.frameTimeHistogramCounts[200] = 10;
+    frameTimeSession.frameTimeHistogramSumsMs[200] = 1000.0;
+    FinalizeLiveStatistics(frameTimeSession);
 
     const MetricStatistics& fps =
         session.statistics[static_cast<size_t>(MetricId::Fps)];
@@ -788,7 +944,12 @@ bool RunStatisticsSelfTest()
            std::fabs(liveSession.statistics[static_cast<size_t>(MetricId::Fps)].average -
                      fps.average) < 0.0001 &&
            std::fabs(liveSession.energyWh - session.energyWh) < 0.000001 &&
-           std::fabs(liveSession.onePercentLowFps - session.onePercentLowFps) < 0.0001;
+           std::fabs(liveSession.onePercentLowFps - session.onePercentLowFps) < 0.0001 &&
+           frameTimeSession.hasOnePercentLowFps &&
+           frameTimeSession.onePercentLowFromFrameTimes &&
+           frameTimeSession.onePercentLowFullSession &&
+           frameTimeSession.onePercentLowFrameSamples == 1000 &&
+           std::fabs(frameTimeSession.onePercentLowFps - 10.0) < 0.0001;
 }
 #endif
 
@@ -892,6 +1053,7 @@ std::string BuildCsv(const SessionData& session)
            << session.powerCoveragePercent << "\r\n";
     output << "总采样次数," << session.totalSampleCount << "\r\n";
     output << "曲线保留步长," << session.retainedSampleStride << "\r\n";
+    output << "FPS统计规则版本," << session.fpsStatisticsVersion << "\r\n";
     output << (session.energyIncludesEstimate ? "估算用电量(度)," : "实际用电量(度),")
            << std::fixed << std::setprecision(6) << session.energyWh / 1000.0 << "\r\n";
     output << "样本上限保护," << (session.sampleLimitReached ? "已触发" : "未触发") << "\r\n\r\n";
@@ -917,8 +1079,10 @@ std::string BuildCsv(const SessionData& session)
                << NumberOrNa(valid, stats.maximum) << ','
                << stats.validSamples << "\r\n";
     }
+    output << "完整会话帧时间统计,"
+           << (session.onePercentLowFullSession ? "1" : "0") << "\r\n";
     output << (session.onePercentLowFromFrameTimes
-                   ? "FPS 1% Low（帧时间）," : "FPS 1% Low（逐秒样本）,")
+                   ? "FPS 1% Low（完整帧时间）," : "FPS 1% Low（逐秒样本）,")
            << NumberOrNa(session.hasOnePercentLowFps,
                          session.onePercentLowFps)
            << ",,," << session.onePercentLowFrameSamples << "\r\n\r\n";
@@ -1388,6 +1552,11 @@ std::shared_ptr<SessionData> LoadSessionCsv(const std::filesystem::path& path,
                 unsigned long stride = 0;
                 if (ParseUnsignedNumber(fields[1], stride) && stride > 0)
                     session->retainedSampleStride = static_cast<size_t>(stride);
+            } else if (fields[0] == "FPS统计规则版本") {
+                unsigned long version = 0;
+                if (ParseUnsignedNumber(fields[1], version))
+                    session->fpsStatisticsVersion =
+                        static_cast<unsigned int>(version);
             } else if (fields[0].find("用电量") != std::string::npos) {
                 double energy = 0.0;
                 if (ParseNumber(fields[1], energy))
@@ -1416,6 +1585,10 @@ std::shared_ptr<SessionData> LoadSessionCsv(const std::filesystem::path& path,
             continue;
         }
         if (section == Section::Statistics) {
+            if (fields[0] == "完整会话帧时间统计") {
+                session->onePercentLowFullSession = fields[1] == "1";
+                continue;
+            }
             if (fields[0].rfind("FPS 1% Low", 0) == 0) {
                 session->hasOnePercentLowFps =
                     ParseNumber(fields[1], session->onePercentLowFps);
@@ -1514,10 +1687,32 @@ std::shared_ptr<SessionData> LoadSessionCsv(const std::filesystem::path& path,
     } else {
         CalculateSessionStatistics(*session);
     }
+    if (session->fpsStatisticsVersion >= kFpsStatisticsVersion &&
+        session->statisticsAuthoritative) {
+        return session;
+    }
+
+    const bool preserveFullFrameTimeLow =
+        session->onePercentLowFullSession &&
+        session->onePercentLowFromFrameTimes &&
+        session->hasOnePercentLowFps &&
+        std::isfinite(session->onePercentLowFps) &&
+        session->onePercentLowFps > 0.0;
+    const double fullFrameTimeLow = session->onePercentLowFps;
+    const unsigned long long fullFrameTimeSamples =
+        session->onePercentLowFrameSamples;
     // Older reports may contain startup Present bursts or a 1% Low snapshot
     // from only the last target segment. Rebuild FPS statistics from the full
-    // filtered timeline while preserving all other recorded statistics.
+    // filtered timeline unless the report explicitly marks a full-session
+    // frame-time result.
     RecalculateFpsStatistics(*session);
+    if (preserveFullFrameTimeLow) {
+        session->onePercentLowFps = fullFrameTimeLow;
+        session->hasOnePercentLowFps = true;
+        session->onePercentLowFromFrameTimes = true;
+        session->onePercentLowFullSession = true;
+        session->onePercentLowFrameSamples = fullFrameTimeSamples;
+    }
     return session;
 }
 
@@ -1678,21 +1873,78 @@ void DrawSessionPlot(const SessionData& session, MetricId metric)
     DrawDashedHorizontal(drawList, plotLeft, plotRight, mapY(stats.maximum),
                          IM_COL32(118, 225, 179, 180), 3.0f, 6.0f);
 
-    bool havePrevious = false;
-    ImVec2 previousPoint;
-    double previousElapsed = 0.0;
-    for (const GameSessionSample& sample : session.samples) {
-        const auto [value, valid] = MetricValue(sample, metric);
-        if (!valid) {
-            havePrevious = false;
-            continue;
+    const size_t maximumDirectPoints = static_cast<size_t>(
+        (std::max)(200.0f, plotWidth * 2.0f));
+    if (session.samples.size() <= maximumDirectPoints) {
+        bool havePrevious = false;
+        ImVec2 previousPoint;
+        double previousElapsed = 0.0;
+        for (const GameSessionSample& sample : session.samples) {
+            const auto [value, valid] = MetricValue(sample, metric);
+            if (!valid) {
+                havePrevious = false;
+                continue;
+            }
+            const ImVec2 point(mapX(sample.elapsedSeconds), mapY(value));
+            if (havePrevious && sample.elapsedSeconds - previousElapsed <= 3.0)
+                drawList->AddLine(previousPoint, point,
+                                  IM_COL32(104, 155, 255, 245), 2.0f);
+            previousPoint = point;
+            previousElapsed = sample.elapsedSeconds;
+            havePrevious = true;
         }
-        const ImVec2 point(mapX(sample.elapsedSeconds), mapY(value));
-        if (havePrevious && sample.elapsedSeconds - previousElapsed <= 3.0)
-            drawList->AddLine(previousPoint, point, IM_COL32(104, 155, 255, 245), 2.0f);
-        previousPoint = point;
-        previousElapsed = sample.elapsedSeconds;
-        havePrevious = true;
+    } else {
+        const size_t bucketCount = static_cast<size_t>(
+            (std::max)(100.0f, plotWidth));
+        const size_t bucketSize = (session.samples.size() + bucketCount - 1) /
+                                  bucketCount;
+        bool havePrevious = false;
+        ImVec2 previousPoint;
+        for (size_t begin = 0; begin < session.samples.size();
+             begin += bucketSize) {
+            const size_t end = (std::min)(session.samples.size(),
+                                          begin + bucketSize);
+            bool haveValue = false;
+            bool haveInvalid = false;
+            double minimum = 0.0;
+            double maximum = 0.0;
+            double elapsedSum = 0.0;
+            size_t validCount = 0;
+            for (size_t index = begin; index < end; ++index) {
+                const auto [value, valid] = MetricValue(session.samples[index], metric);
+                if (!valid) {
+                    haveInvalid = true;
+                    continue;
+                }
+                if (!haveValue) {
+                    minimum = value;
+                    maximum = value;
+                    haveValue = true;
+                } else {
+                    minimum = (std::min)(minimum, static_cast<double>(value));
+                    maximum = (std::max)(maximum, static_cast<double>(value));
+                }
+                elapsedSum += session.samples[index].elapsedSeconds;
+                ++validCount;
+            }
+            if (!haveValue || validCount == 0) {
+                havePrevious = false;
+                continue;
+            }
+
+            const double elapsed = elapsedSum / static_cast<double>(validCount);
+            const float x = mapX(elapsed);
+            const float minimumY = mapY(minimum);
+            const float maximumY = mapY(maximum);
+            drawList->AddLine(ImVec2(x, minimumY), ImVec2(x, maximumY),
+                              IM_COL32(104, 155, 255, 225), 1.5f);
+            const ImVec2 midpoint(x, (minimumY + maximumY) * 0.5f);
+            if (havePrevious && !haveInvalid)
+                drawList->AddLine(previousPoint, midpoint,
+                                  IM_COL32(104, 155, 255, 190), 1.0f);
+            previousPoint = midpoint;
+            havePrevious = !haveInvalid;
+        }
     }
 
     drawList->AddText(ImVec2(plotLeft, plotBottom + 7.0f),
@@ -1705,18 +1957,35 @@ void DrawSessionPlot(const SessionData& session, MetricId metric)
     if (ImGui::IsItemHovered()) {
         const float mouseX = std::clamp(ImGui::GetMousePos().x, plotLeft, plotRight);
         const double targetElapsed = (mouseX - plotLeft) / plotWidth * xMax;
+        const auto lower = std::lower_bound(
+            session.samples.begin(), session.samples.end(), targetElapsed,
+            [](const GameSessionSample& sample, double elapsed) {
+                return sample.elapsedSeconds < elapsed;
+            });
         const GameSessionSample* nearest = nullptr;
         double nearestDistance = (std::numeric_limits<double>::max)();
-        for (const GameSessionSample& sample : session.samples) {
-            const auto [value, valid] = MetricValue(sample, metric);
+        for (auto right = lower; right != session.samples.end(); ++right) {
+            const auto [value, valid] = MetricValue(*right, metric);
+            (void)value;
+            if (valid) {
+                nearest = &*right;
+                nearestDistance = std::fabs(right->elapsedSeconds - targetElapsed);
+                break;
+            }
+        }
+        auto left = lower;
+        while (left != session.samples.begin()) {
+            --left;
+            const auto [value, valid] = MetricValue(*left, metric);
             (void)value;
             if (!valid)
                 continue;
-            const double distance = std::fabs(sample.elapsedSeconds - targetElapsed);
+            const double distance = std::fabs(left->elapsedSeconds - targetElapsed);
             if (distance < nearestDistance) {
-                nearest = &sample;
+                nearest = &*left;
                 nearestDistance = distance;
             }
+            break;
         }
         if (nearest) {
             const auto [value, valid] = MetricValue(*nearest, metric);
@@ -2668,6 +2937,7 @@ struct GameSessionReportFeature::Impl {
     SYSTEMTIME candidateStartLocal = {};
     std::string candidateProcessName;
     ULONGLONG lastUpdateTick = 0;
+    unsigned long long lastPowerResumeSequence = 0;
 
     std::unique_ptr<SessionData> activeSession;
     std::shared_ptr<const SessionData> lastCompletedSession;
@@ -2906,6 +3176,7 @@ struct GameSessionReportFeature::Impl {
     void BeginSession(const FeatureContext& context, ULONGLONG now)
     {
         auto session = std::make_unique<SessionData>();
+        session->fpsStatisticsVersion = kFpsStatisticsVersion;
         session->processId = candidatePid;
         session->processName = QueryProcessFilename(candidatePid);
         if (session->processName.empty())
@@ -3000,6 +3271,7 @@ struct GameSessionReportFeature::Impl {
             return;
         activeSession->lastSampleTick = now;
         GameSessionSample sample = MakeSample(context, now);
+        MergeFrameTimeHistogram(*activeSession, context, sample.elapsedSeconds);
         AccumulateLiveSample(*activeSession, sample);
         if (activeSession->samples.size() >= kMaxSamples) {
             activeSession->sampleLimitReached = true;
@@ -3177,6 +3449,16 @@ struct GameSessionReportFeature::Impl {
         const bool longGap = lastUpdateTick != 0 && now - lastUpdateTick > kLongUpdateGapMs;
         lastUpdateTick = now;
 
+        if (context.powerResumeSequence != lastPowerResumeSequence) {
+            lastPowerResumeSequence = context.powerResumeSequence;
+            if (activeSession && context.lastSuspendDurationMs > 0) {
+                activeSession->pausedMs += context.lastSuspendDurationMs;
+                activeSession->lastSampleTick = now;
+                activeSession->hasPreviousTimelineSample = false;
+                activeSession->hasPreviousPowerSample = false;
+            }
+        }
+
         if (!enabled) {
             DiscardActive();
             return;
@@ -3190,12 +3472,6 @@ struct GameSessionReportFeature::Impl {
 
         if (longGap) {
             ResetCandidate();
-            if (activeSession && targetEligible &&
-                context.gameProcessId == activeSession->processId) {
-                const ULONGLONG gap = now - activeSession->lastTargetTick;
-                activeSession->pausedMs += gap;
-                activeSession->lastSampleTick = now;
-            }
         }
 
         if (activeSession) {
@@ -3374,6 +3650,27 @@ struct GameSessionReportFeature::Impl {
         }
         test.Update(context);
 
+        const ULONGLONG pausedBeforeResume = test.activeSession->pausedMs;
+        FeatureContext resumedContext = context;
+        resumedContext.powerResumeSequence = 1;
+        resumedContext.lastSuspendDurationMs = 5000;
+        test.Update(resumedContext);
+        if (!test.activeSession ||
+            test.activeSession->pausedMs != pausedBeforeResume + 5000) {
+            return false;
+        }
+        test.Update(resumedContext);
+        if (!test.activeSession ||
+            test.activeSession->pausedMs != pausedBeforeResume + 5000) {
+            return false;
+        }
+        test.lastUpdateTick = GetTickCount64() - kLongUpdateGapMs - 1;
+        test.Update(resumedContext);
+        if (!test.activeSession ||
+            test.activeSession->pausedMs != pausedBeforeResume + 5000) {
+            return false;
+        }
+
         context.gameProcessId += 1;
         test.Update(context);
         if (!test.activeSession || test.lastCompletedSession ||
@@ -3408,8 +3705,12 @@ struct GameSessionReportFeature::Impl {
         first.fpsValid = true;
         GameSessionSample last = first;
         last.elapsedSeconds = 32.0;
-        autoOpenTest.activeSession->samples.push_back(first);
-        autoOpenTest.activeSession->samples.push_back(last);
+        for (int second = 2; second <= 32; ++second) {
+            GameSessionSample sample = first;
+            sample.elapsedSeconds = static_cast<double>(second);
+            AccumulateLiveSample(*autoOpenTest.activeSession, sample);
+            autoOpenTest.activeSession->samples.push_back(sample);
+        }
         autoOpenTest.FinalizeActive(autoOpenTest.activeSession->startTick + 32000,
                                     CurrentLocalTime(), true);
         if (!autoOpenTest.openRequested.load(std::memory_order_acquire) ||
@@ -3461,6 +3762,7 @@ struct GameSessionReportFeature::Impl {
         session->startLocal = CurrentLocalTime();
         session->endLocal = session->startLocal;
         session->durationSeconds = 32.0;
+        session->fpsStatisticsVersion = 0;
         GameSessionSample startupSample;
         startupSample.elapsedSeconds = 2.0;
         startupSample.fps = 1598.4f;
@@ -3595,9 +3897,12 @@ bool GameSessionReportFeature::SaveCsv() const
 void GameSessionReportFeature::Init()
 {
 #if defined(FPSOVERLAY_UI_QA)
-    if (!RunStatisticsSelfTest() || !impl_->RunLifecycleSelfTest() ||
-        !impl_->RunPersistenceSelfTest())
-        std::terminate();
+    if (!RunStatisticsSelfTest())
+        ExitProcess(201);
+    if (!impl_->RunLifecycleSelfTest())
+        ExitProcess(202);
+    if (!impl_->RunPersistenceSelfTest())
+        ExitProcess(203);
 #endif
     impl_->initialized = true;
     impl_->StartHistoryWorker();
@@ -4000,7 +4305,7 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
     const MetricStatistics& systemPower = Stats(*report, MetricId::SystemPower);
     const std::string fpsValue = FormatMetricAverage(fps, "", 1);
     const std::string lowFpsSource = report->onePercentLowFromFrameTimes
-        ? "帧时间 1% Low " : "逐秒 1% Low ";
+        ? "完整帧时间 1% Low " : "逐秒 1% Low ";
     const std::string fpsDetail = report->hasOnePercentLowFps
         ? lowFpsSource + NumberOrNa(true, report->onePercentLowFps, 1)
         : lowFpsSource + "N/A";

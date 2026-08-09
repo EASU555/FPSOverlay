@@ -227,29 +227,38 @@ void VideoFullscreenDetector::WorkerMain()
 {
     const HRESULT initResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comReady = SUCCEEDED(initResult);
+    ProcessParentMap cachedProcessParents;
+    ULONGLONG lastProcessScanTick = 0;
 
     for (;;) {
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            if (wakeCv_.wait_for(lock, std::chrono::milliseconds(500), [this]() {
-                    return stopRequested_;
-                })) {
-                break;
-            }
-        }
-
         std::vector<DWORD> activePids;
-        ProcessParentMap processParents;
         const bool scanOk = comReady && CollectActiveAudioProcesses(activePids);
-        const bool processScanOk = BuildProcessParentMap(processParents);
+        const ULONGLONG now = GetTickCount64();
+        bool processParentsUpdated = false;
+        if (lastProcessScanTick == 0 || now < lastProcessScanTick ||
+            now - lastProcessScanTick >= 2000ULL) {
+            ProcessParentMap refreshedParents;
+            if (BuildProcessParentMap(refreshedParents)) {
+                cachedProcessParents = std::move(refreshedParents);
+                processParentsUpdated = true;
+            }
+            lastProcessScanTick = now;
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopRequested_)
                 break;
             activeAudioProcessIds_ = std::move(activePids);
-            processParents_ = processScanOk
-                ? std::move(processParents) : ProcessParentMap{};
+            if (processParentsUpdated)
+                processParents_ = cachedProcessParents;
             audioSnapshotValid_ = scanOk;
+        }
+
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (wakeCv_.wait_for(lock, std::chrono::milliseconds(1000), [this]() {
+                return stopRequested_;
+            })) {
+            break;
         }
     }
 

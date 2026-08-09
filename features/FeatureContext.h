@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <windows.h>
 
 struct FeatureContext {
@@ -9,6 +10,15 @@ struct FeatureContext {
     unsigned long long frameTimeSampleCount = 0;
     DWORD frameTimeStatsProcessId = 0;
     bool hasFrameTimeOnePercentLowFps = false;
+    const unsigned int* frameTimeHistogramCounts = nullptr;
+    const double* frameTimeHistogramSumsMs = nullptr;
+    size_t frameTimeHistogramBinCount = 0;
+    double frameTimeHistogramBinWidthMs = 0.0;
+    unsigned long long frameTimeHistogramSequence = 0;
+    unsigned long long frameTimeHistogramSegment = 0;
+    unsigned long long frameTimeHistogramTotalSamples = 0;
+    unsigned int frameTimeHistogramSource = 0;
+    DWORD frameTimeHistogramProcessId = 0;
 
     float cpuUsage = 0.0f;
     float cpuTempC = 0.0f;
@@ -66,6 +76,8 @@ struct FeatureContext {
     int batteryPercent = 0;
     bool hasBatteryPercent = false;
     bool batteryCharging = false;
+    unsigned long long powerResumeSequence = 0;
+    unsigned long long lastSuspendDurationMs = 0;
     float acInputPowerW = 0.0f;
     bool hasAcInputPower = false;
     char acInputPowerSource[96] = "";
