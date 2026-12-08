@@ -105,7 +105,14 @@
   </ItemDefinitionGroup>
   
   <ItemGroup>
+    <ClCompile Include="src\HeadlessQa.cpp" />
     <ClCompile Include="src\main.cpp" />
+    <ClCompile Include="src\telemetry\FrameProvider.cpp" />
+    <ClCompile Include="src\telemetry\FrameTelemetryCoordinator.cpp" />
+    <ClCompile Include="src\telemetry\LegacyEtwFrameProvider.cpp" />
+    <ClCompile Include="src\telemetry\PresentMonFrameProvider.cpp" />
+    <ClCompile Include="src\telemetry\TelemetrySnapshot.cpp" />
+    <ClCompile Include="src\Win32Support.cpp" />
     <ClCompile Include="features\FeatureRegistry.cpp" />
     <ClCompile Include="features\GameSessionReportFeature.cpp" />
     <ClCompile Include="features\LaptopPowerFeature.cpp" />
@@ -125,18 +132,41 @@
     <ClInclude Include="libs\imgui\backends\imgui_impl_win32.h" />
     <ClInclude Include="libs\lhwm\lhwm-cpp-wrapper.h" />
     <ClInclude Include="features\Feature.h" />
+    <ClInclude Include="features\BrimDeckLauncher.h" />
+    <ClInclude Include="features\BrimDeckTelemetry.h" />
     <ClInclude Include="features\FeatureContext.h" />
     <ClInclude Include="features\FeatureRegistry.h" />
     <ClInclude Include="features\GameSessionReportFeature.h" />
     <ClInclude Include="features\LaptopPowerFeature.h" />
+    <ClInclude Include="features\MonitoringAlertState.h" />
     <ClInclude Include="features\ResolutionScalingFeature.h" />
     <ClInclude Include="features\VideoFullscreenDetector.h" />
     <ClInclude Include="features\SettingsUi.h" />
+    <ClInclude Include="features\SettingsExperience.h" />
+    <ClInclude Include="src\UiPreviewQa.h" />
+    <ClInclude Include="src\HeadlessQa.h" />
+    <ClInclude Include="src\MonotonicClock.h" />
+    <ClInclude Include="src\telemetry\FrameProvider.h" />
+    <ClInclude Include="src\telemetry\FrameTelemetryCoordinator.h" />
+    <ClInclude Include="src\telemetry\LegacyEtwFrameProvider.h" />
+    <ClInclude Include="src\telemetry\PresentMonFrameProvider.h" />
+    <ClInclude Include="src\telemetry\TelemetrySnapshot.h" />
     <ClInclude Include="src\version.h" />
+    <ClInclude Include="src\Win32Support.h" />
   </ItemGroup>
   
   <ItemGroup>
     <ResourceCompile Include="src\resource.rc" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="libs\presentmon\PresentMon-2.4.1-x64.exe">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="libs\presentmon\LICENSE.txt">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <TargetPath>PresentMon-LICENSE.txt</TargetPath>
+    </Content>
   </ItemGroup>
   
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

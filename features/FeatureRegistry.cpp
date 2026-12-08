@@ -7,6 +7,7 @@
 #include "imgui.h"
 #include "GameSessionReportFeature.h"
 #include "LaptopPowerFeature.h"
+#include "MonitoringAlertState.h"
 #include "ResolutionScalingFeature.h"
 #include "SettingsUi.h"
 
@@ -25,14 +26,18 @@ public:
     void DrawOverlay(const FeatureContext& context) override
     {
         if (!enabled_) return;
-        const bool cpuHot = context.hasCpuTemp && context.cpuTempC >= (float)thresholdC_;
-        const bool gpuHot = context.hasGpuTemp && context.gpuTempC >= (float)thresholdC_;
+        const bool cpuHot = MonitoringAlerts::ValidTemperature(
+            context.hasCpuTemp, context.hardwareSensorDataStale, context.cpuTempC) &&
+            context.cpuTempC >= static_cast<float>(thresholdC_);
+        const bool gpuHot = MonitoringAlerts::ValidTemperature(
+            context.hasGpuTemp, context.hardwareSensorDataStale, context.gpuTempC) &&
+            context.gpuTempC >= static_cast<float>(thresholdC_);
         if (!cpuHot && !gpuHot) return;
 
         ImGui::Spacing();
         ImGui::Separator();
         if (cpuHot)
-            ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.18f, 1.0f), "CPU 温度警告 %.0f°C", context.cpuTempC);
+            ImGui::TextColored(SettingsUi::Danger(), "CPU 温度警告 %.0f°C", context.cpuTempC);
         if (gpuHot)
             ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.18f, 1.0f), "GPU 温度警告 %.0f°C", context.gpuTempC);
     }
@@ -41,12 +46,12 @@ public:
     {
         bool changed = false;
         bool en = enabled_;
-        if (ImGui::Checkbox("启用温度警告", &en)) {
+        if (SettingsUi::CheckboxRow("启用温度警告", &en)) {
             enabled_ = en;
             changed = true;
         }
         ImGui::BeginDisabled(!enabled_);
-        changed |= ImGui::SliderInt("温度阈值##temperature_alert", &thresholdC_, 50, 110, "%d°C");
+        changed |= SettingsUi::SliderIntRow("温度阈值", "温度阈值##temperature_alert", &thresholdC_, 50, 110, "%d°C");
         ImGui::EndDisabled();
         return changed;
     }
@@ -63,72 +68,73 @@ public:
     bool enabled() const override { return enabled_; }
     void setEnabled(bool value) override
     {
+        if (enabled_ == value)
+            return;
         enabled_ = value;
-        lowFpsAccum_ = 0.0f;
-        lastUpdateTick_ = 0;
-        active_ = false;
+        state_.Reset();
     }
 
-    void SetThreshold(int value) { threshold_ = std::clamp(value, 15, 240); }
+    void SetThreshold(int value)
+    {
+        const int normalized = std::clamp(value, 15, 240);
+        if (normalized != threshold_) {
+            threshold_ = normalized;
+            state_.Reset();
+        }
+    }
     int Threshold() const { return threshold_; }
-    void SetSeconds(float value) { seconds_ = std::clamp(value, 1.0f, 15.0f); }
+    void SetSeconds(float value)
+    {
+        const float normalized = MonitoringAlerts::NormalizeLowFpsSeconds(value);
+        if (normalized != seconds_) {
+            seconds_ = normalized;
+            state_.Reset();
+        }
+    }
     float Seconds() const { return seconds_; }
 
     void Update(FeatureContext& context) override
     {
-        if (!enabled_ || !context.isInGame || context.fps <= 0.0f) {
-            lowFpsAccum_ = 0.0f;
-            active_ = false;
-            lastUpdateTick_ = 0;
+        if (!enabled_) {
+            state_.Reset();
             return;
         }
-
-        const ULONGLONG now = GetTickCount64();
-        if (lastUpdateTick_ == 0) {
-            lastUpdateTick_ = now;
-            return;
-        }
-
-        const ULONGLONG elapsedMs = now - lastUpdateTick_;
-        lastUpdateTick_ = now;
-        if (elapsedMs > 1000) {
-            // Do not turn a sleep/resume or a long UI stall into a false
-            // continuous low-FPS alert.
-            lowFpsAccum_ = 0.0f;
-            active_ = false;
-            return;
-        }
-
-        const float dt = static_cast<float>(elapsedMs) / 1000.0f;
-        if (context.fps < (float)threshold_) {
-            lowFpsAccum_ += dt;
-        } else {
-            lowFpsAccum_ = 0.0f;
-        }
-        active_ = lowFpsAccum_ >= seconds_;
+        state_.Update(context.gameProcessId, context.isInGame, context.fps,
+                      threshold_, seconds_, fpsoverlay::time::MonotonicNowMs());
     }
 
     void DrawOverlay(const FeatureContext& context) override
     {
-        if (!enabled_ || !active_) return;
+        if (!enabled_ || !state_.Active() || !context.isInGame ||
+            context.gameProcessId != state_.ProcessId() ||
+            !std::isfinite(context.fps) || context.fps <= 0.0f ||
+            context.fps >= static_cast<float>(threshold_)) return;
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.15f, 1.0f),
                            "FPS 偏低 %.0f < %d，已持续 %.1fs",
-                           context.fps, threshold_, lowFpsAccum_);
+                           context.fps, threshold_, state_.DurationSeconds());
     }
 
     bool DrawSettings(FeatureContext&) override
     {
         bool changed = false;
         bool en = enabled_;
-        if (ImGui::Checkbox("启用低 FPS 提醒", &en)) {
+        if (SettingsUi::CheckboxRow("启用低 FPS 提醒", &en)) {
             setEnabled(en);
             changed = true;
         }
         ImGui::BeginDisabled(!enabled_);
-        changed |= ImGui::SliderInt("FPS 阈值##low_fps", &threshold_, 15, 240);
-        changed |= ImGui::SliderFloat("持续秒数##low_fps", &seconds_, 1.0f, 15.0f, "%.1fs");
+        int threshold = threshold_;
+        if (SettingsUi::SliderIntRow("FPS 阈值", "FPS 阈值##low_fps", &threshold, 15, 240)) {
+            SetThreshold(threshold);
+            changed = true;
+        }
+        float seconds = seconds_;
+        if (SettingsUi::SliderFloatRow("持续秒数", "持续秒数##low_fps", &seconds, 1.0f, 15.0f, "%.1fs")) {
+            SetSeconds(seconds);
+            changed = true;
+        }
         ImGui::EndDisabled();
         return changed;
     }
@@ -137,9 +143,7 @@ private:
     bool enabled_ = true;
     int threshold_ = 45;
     float seconds_ = 3.0f;
-    float lowFpsAccum_ = 0.0f;
-    bool active_ = false;
-    ULONGLONG lastUpdateTick_ = 0;
+    MonitoringAlerts::LowFpsState state_;
 };
 
 class GameAutoOverlayFeature final : public Feature {
@@ -181,7 +185,7 @@ public:
     {
         bool changed = false;
         bool en = enabled_;
-        if (ImGui::Checkbox("检测到游戏时自动显示覆盖层", &en)) {
+        if (SettingsUi::CheckboxRow("检测到游戏时自动显示覆盖层", &en)) {
             setEnabled(en);
             changed = true;
         }
@@ -364,6 +368,16 @@ bool FeatureRegistry::DrawGameSessionReportPage(FeatureContext& context)
     }
     return false;
 }
+
+#if defined(FPSOVERLAY_UI_QA)
+void FeatureRegistry::PrepareUiPreview()
+{
+    for (auto& feature : features_) {
+        if (auto* report = AsGameSessionReport(feature.get()))
+            report->PrepareUiPreview();
+    }
+}
+#endif
 
 bool FeatureRegistry::ConsumeGameSessionReportOpenRequest()
 {

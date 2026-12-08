@@ -1,5 +1,383 @@
 # 测试记录
 
+## v1.10.82 位置、诊断和退出
+
+- Release、UI-QA 和严格 MSVC 静态分析通过，编译无警告，23 项依赖哈希通过。--headless-qa 和 --overlay-recovery-qa 退出码均为 0。
+- 隔离 QA 使用正式配置的副本。将旧坐标设为 (7999, 7999)，2560×1516 客户区内面板实际贴到右下角，恢复前日志报告窗口可见、越界否和上次成功提交距今 16 ms。
+- 使用 QA 专用的 --qa-host-retry 模拟窗口类不可用。连续三次重建失败期间产生功耗样本，点击托盘「退出」后退出码为 0。
+- 窗口偏移下验证客户区命中，覆盖拖动阈值、超大面板、窗口最小化和 DirectX 重建。实测 Ctrl 悬停、单击保留预设，纵向布局从 (16, 16) 拖动后保存 (88, 112)，GamePP 布局也可拖动。
+- 真实双屏、独占全屏、长时间游戏及物理休眠留待实机验证。
+
+## v1.10.81 覆盖层显示恢复
+
+- Release、UI-QA、Headless QA 和严格 MSVC 静态分析通过，23 项供应商依赖哈希一致。
+- `overlay_uiqa_v1.10.81.exe --overlay-recovery-qa` 退出码 0。使用真实 Win32 窗口和 D3D 交换链，验证隐藏和最小化后能无激活恢复，策略隐藏仍有效，已绑定缓冲区可调整尺寸，托盘恢复命令可达，D3D 重建后可调用 Present。
+- 真实游戏、独占全屏、长时间运行、休眠和显示器切换尚需在原现场复测。
+
+## v1.10.80 BrimDeck 指标共享
+
+- [x] 修改前归档 `2026-10-28_2044_v1.10.79_实时共享前`；Release 与 UI-QA 编译、Headless QA 和严格 `/analyze` 通过，分析 0 个缺陷，23 个依赖哈希通过。
+- [x] 共享内存测试覆盖无数据、正常值、缺失指标、写入中、过期、版本不符及发布者关闭；C++ 模拟发布者到 C# 读取跨语言测试通过。BrimDeck 原有核心及媒体测试通过。
+- [ ] 用户实测正式 FPSOverlay 与随包 BrimDeck 同时运行、游戏进出、关闭一方、休眠唤醒和不同权限级别；已有旧 BrimDeck 应先退出。新深色主题和监控页需实际视觉检查。
+- 未运行正式 FPSOverlay，未安装驱动、服务，未修改生产配置或计划任务。UI-QA 预览被其他窗口遮挡，不能计为视觉验收通过。
+
+## v1.10.79 BrimDeck 组件接入首版
+
+- [x] 修改前归档 `2026-10-28_2029_v1.10.78_BrimDeck组件接入前`，保留用户现有工作区；原 v1.10.78 Headless 自检在上一轮通过。
+- [x] Release、UI-QA `/W4 /permissive- /Zi` 构建通过，Headless QA 返回 0；严格 `/analyze:external- /WX` 0 缺陷，23 项旧依赖哈希通过。
+- [x] 官方 BrimDeck 源码固定提交 `01e8bb7077245cc933b032c635409b283597faf2`，仅加入 companion 自启动迁移保护。修改后 .NET 10 构建及自包含发布通过，核心测试 1303 项、媒体测试 83 项通过。
+- [x] `tests/brimdeck-launch-smoke.cpp` 使用新建隔离中文目录测试组件不存在的失败结果、通过 Windows 桌面外壳启动测试进程以及参数传递。未用它启动正式 BrimDeck 或正式 FPSOverlay。
+- [x] UI-QA 在 175% DPI 检查「桌面显示」入口和按钮响应；QA 模式不启动组件，不读写生产配置。
+- [x] 两个运行目录、运行包与固定快捷方式同步；524 个原有非替换文件哈希不变。源码包包含项目和组件源码，并排除构建输出。
+- [ ] 实机测试从管理员 FPSOverlay 启动 BrimDeck，确认两者各自设置、自启动项、音乐和 AI 用量正常；已有 BrimDeck 单实例场景须单独确认。
+- [ ] 游戏、切出、B站视频三态、休眠唤醒和多显示器下检查两个独立窗口不会互相遮挡；独占全屏和反作弊游戏仍可能限制外部窗口。
+- [ ] FPSOverlay 指标共享、统一主题、灵动岛独立开关及显示规则尚未实现；本版不能视为完整融合。
+
+日志：`build/v1.10.79-release.log`、`v1.10.79-uiqa.log`、`v1.10.79-headless.log`、`v1.10.79-analyze.log`、`v1.10.79-brimdeck-*.log`。
+
+## v1.10.78 报告历史验收
+
+- [x] 修改前 v1.10.77 Headless QA 返回 0；归档一次到 `2026-10-13_1148_v1.10.77_报告历史优化前`，保留之前全部未提交改动。
+- [x] Release、UI-QA 以 `/W4 /permissive- /Zi` 编译通过，无编译 warning/error；Headless QA 返回 0；严格 `/analyze:external- /WX` 为 0 个 DEFECT，23/23 依赖哈希一致。
+- [x] 新增隔离临时中文目录的历史测试：真实 CSV 摘要读取；开始时间优先于文件修改时间；9/100 秒和 9/100 FPS 的数值升降序；N/A 末尾；中文进程/日期多词筛选；同一索引与查询复用缓存。
+- [x] 后台读取测试覆盖自动选择、刷新保留本局、已选文件移出列表后保留视图、文件丢失/损坏、恢复后重试、连续选择最后请求生效、迟到结果拒绝、切回本局使旧请求失效、停止时线程回收。所有文件写入/删除仅发生于本次创建的临时 QA 目录。
+- [x] 隔离 `--ui-preview` 在 175% DPI 检查四行历史、FPS 升降序、刷新保留未保存本局、按进程搜索；仅重命名新建的 QA 测试 CSV 模拟缺失，确认错误文件名、失败标记与重试按钮，恢复后重试成功，详情为所选场次。窄窗横向滚动后可查看排序列，主窗口正常关闭。
+- [x] 与本轮归档比对，`src/main.cpp`、全部帧遥测、FeatureRegistry/Context、功耗、全屏识别、分辨率和配色等 17 个关键文件哈希不变；既有 Legacy golden、FPS/1% Low、报告生命周期、保存恢复及功耗模型测试通过。
+- [x] 未运行正式 Release、安装驱动、修改权限/生产配置/自启/计划任务，未提交或发布。
+- [x] 两个运行目录 EXE 与构建哈希一致，运行/源码 ZIP 和固定桌面快捷方式同步；449 个原有非替换文件哈希一致，配置、日志、历史 CSV 和旧版本包没有删除或覆盖。
+
+日志：`build/v1.10.78-release.log`、`v1.10.78-uiqa.log`、`v1.10.78-headless.log`、`v1.10.78-analyze.log`；分析 XML 为 `build/analyze/native-analysis.xml`。首次 UI-QA 构建因版本号与 manifest 不一致被前置检查阻止，统一后最终构建通过。
+
+人工复测：
+1. 完成一局游戏后，在「游戏报告」按时长/FPS 排序并搜索不同游戏，核对打开的场次。
+2. 查看旧报告时刷新，或新 CSV 后台保存完成，当前查看场次不应被列表刷新切走。
+3. 真实游戏和休眠唤醒后确认 FPS、提醒和自动报告行为保持原样；本轮没有运行真实游戏或执行休眠测试。
+
+边界：只展示原扫描规则选出的最近修改 100 份文件，再按所选字段排序；不是全磁盘历史搜索。排序不跨应用重启保存；关闭自动保存的报告仍仅保留最近一局内存数据。
+
+## v1.10.77 功能可靠性验收
+
+- [x] 修改前 v1.10.76 Headless QA 返回 0；仅创建一次源码、发布文件与源码包归档。
+- [x] Release 和 UI-QA 使用 `/W4 /permissive- /Zi` 编译通过，无 warning/error；严格 `/analyze:external- /WX` 0 个 DEFECT，依赖 23/23 SHA-256 通过。上一版分析基线同为 0。
+- [x] Headless QA 返回 0。提醒测试覆盖同 PID 连续低 FPS、阈值等值不报警、换游戏、切出、无 PID、0/负数/NaN/Inf、中断与倒退时间、49 天以上正常计时、无效持续秒数及温度缺失/陈旧/范围校验。
+- [x] 保存恢复自检只在新建的临时中文 QA 目录中写文件：`.tmp` 目录导致实际打开失败，确认错误与报告保留；重试成功，路径不覆盖旧报告；重复提交拒绝；关闭记录器仍能补存；StopThreads 完成最后写入，停写后拒绝新任务；四项队列满时不启动新线程；状态/路径/错误的并发读取一致。
+- [x] 中文 CSV 回读正常，保存前后序列化内容相同；既有 Legacy golden、报告统计/生命周期、遥测来源回退、配色和功耗模型回归通过。`src/main.cpp`、帧遥测、功耗/分辨率/全屏识别与配色等 16 个关键文件与本轮归档完全一致。
+- [x] 隔离 UI-QA 在 175% DPI 下检查独立报告未保存/失败状态与按钮；实际点击独立窗口「保存本局 CSV」及设置页「重试保存 CSV」，生成不覆盖旧文件的 `_2`/`_3` CSV。成功后按钮/保存路径更新，自动保存开关仍关闭，性能数值未变化。
+- [x] 程序、版本 EXE、运行 ZIP、源码 ZIP 和固定桌面快捷方式同步；415 个原有非替换运行文件哈希不变。未运行正式 Release、修改生产配置/权限/自启/计划任务、安装驱动或提交发布。
+
+日志：`build/v1.10.77-release.log`、`v1.10.77-uiqa.log`、`v1.10.77-headless.log`、`v1.10.77-analyze.log`；静态分析 XML 为 `build/analyze/native-analysis.xml`。
+
+人工复测：
+1. 关闭自动保存，完成游戏后从独立报告补存，历史列表中可查看，重启后 CSV 仍在。
+2. 在不可写目录尝试保存，恢复目录写入权限后重试；已有报告不被覆盖。
+3. 连续低 FPS 达到设定时间才提醒；切到另一款游戏或修改阈值后重新计时。
+4. 休眠唤醒和传感器短暂失效后，提醒不会沿用旧数据，正常数据恢复后仍可告警。
+5. 补存后立即退出程序，文件完整；真实游戏各 Overlay 布局、FPS 与报告数值正常。
+
+QA 保存状态预览：在 QA EXE 旁放隔离的 `uiqa-save-fixture.csv`，设置进程环境变量 `FPSOVERLAY_UI_QA_REPORT_SAVE_STATE=disabled` 或 `failed`，再使用 `--ui-preview`。这仅适用于 QA 编译，不读取生产配置；实际点击保存只写 QA EXE 旁的 `GameSessionReports`。Headless 不使用该夹具、不打开 UI。
+
+## v1.10.76 个性配色验收
+
+- [x] 修改前归档一次当前 v1.10.75 源码、发布目录与源码包；v1.10.75 Headless QA 返回 0。
+- [x] Release 与 UI-QA `/W4 /permissive- /Zi` 编译通过，最终构建无 warning/error。
+- [x] Headless QA 返回 0：十五个枚举值、越界回退、名称与常态色互异、原九套五角色颜色逐项 golden 一致；新方案五角色对 `#222228` 对比度 >=4.5、三级 RGB 距离 >=0.25。旧阈值/无效值、Legacy 与报告等回归测试通过。
+- [x] 隔离 UI-QA 逐一检查六套方案的选择、示例预览和彩色图例；最终菜单已复查新方案优先展示。175% DPI 最大化/窄窗的预览换行正常，切换配色不改变示例尺寸，明确显示示例标记。
+- [x] 严格 `/analyze:external- /WX` 修改前后均为 0 个缺陷，最终分析无 warning/error，依赖 23/23 哈希通过。
+- [x] 两个运行目录、源码 ZIP 和固定桌面快捷方式同步；400 个原有非替换文件哈希不变，原配置、日志与历史记录保留。未运行正式 Release，未操作驱动、任务计划或线上发布。
+
+最终日志：`build/v1.10.76-release-final.log`、`v1.10.76-uiqa-final.log`、`v1.10.76-headless-final.log`、`v1.10.76-analyze.log`。32 个其他源码文件与修改前归档哈希一致，main 的变化仅在设置配色区，实际 Overlay 绘制块未变。
+
+人工复测：在真实游戏明暗背景下比较新方案，按需要提高已有背景不透明度；重新打开程序确认选择持久化；不同 Overlay 布局的颜色分级和统一文字基线保持正常。RGB 距离只用于防止颜色表意外趋同，不是感知色差或色弱适配保证。
+
+## v1.10.75 用户体验验收
+
+- [x] 修改前 v1.10.74 Headless QA 返回 0；本轮只创建一次源码、运行文件和源码包归档。
+- [x] Release 和 UI-QA 使用 `/W4 /permissive- /Zi` 编译通过，构建日志无 warning/error。
+- [x] Headless QA 实际返回 0，包含新增搜索匹配、页面关键词、保存状态和 75%–400% 字体/控件高度测试；原 Legacy golden、报告统计、功耗和恢复测试保持通过。
+- [x] 严格 `/analyze:external- /WX` 自有代码 0 缺陷，无 warning/error；23 项依赖 SHA-256 一致。
+- [x] 隔离 UI-QA：中文设置关键词与英文大小写历史筛选、无匹配与清除；侧栏键盘焦点；各页面独立滚动；点击开关标签和状态徽章；禁用开关不可改；修改后显示待保存。
+- [x] 隔离 UI-QA：点击历史整行加载、无匹配时保留所选报告、四条完整记录和窄窗口滚动；175% DPI 最大化/窄窗的状态栏没有裁字。长名称由 UTF-8 边界安全截断并提供完整提示，仍需其他 DPI 人工复测。
+- [x] 两个运行目录、源码包和固定桌面快捷方式同步 v1.10.75；396 个原有非替换文件哈希不变，用户配置及历史 CSV 保留。未运行正式 Release，未安装驱动、操作计划任务或线上发布。
+
+人工复测：正常程序中立即保存与关闭设置保存均保留原选项；不可写目录提示保存失败且不丢弃当前修改；真实游戏中打开设置后 Overlay 保持显示、切出游戏不提前结束报告。
+
+实际验收日志：`build/v1.10.75-release.log`、`v1.10.75-uiqa.log`、`v1.10.75-headless.log`、`v1.10.75-analyze.log`。分析 XML `build/analyze/native-analysis.xml` 为 0 个 DEFECT。与归档比较，28 个其他源码文件未改，Overlay 绘制块、采集和报告统计算法保持原样。
+
+## v1.10.74 功耗模型验收
+
+- [x] Release、UI-QA 构建成功，无编译 warning/error；Headless QA 成功。功耗自检新增接入 `RunHeadlessQa()`，失败返回 220；旧自检仅由 Feature Init 调用的问题已纠正。
+- [x] 测试覆盖：无核心功耗输入、过期数据、新鲜对比采样回退、NaN/Inf、核显/独显区分、降低缺失输入置信度、250ms/2s 小变化时间等价、快速升降无过冲、来源切换、长间隔与倒退时间重置、关闭平滑直通。
+- [x] MSVC 严格 `/analyze` 0 缺陷，23 项依赖哈希通过；日志见 `build/v1.10.74-*.log`。
+- [x] `tests/power-model-replay.ps1` 使用 20260809 对比 CSV 的 1984 条有效内部功耗采样回放：250ms 时旧/新输出距原始模型值均差 5.351/5.328W；2000ms 时为 5.193/2.871W。均无过冲。这是响应滞后指标，不是与真实电表的误差。
+- [x] 与本轮归档比较，main 仅新增 include 和 Headless 测试调用，Overlay/FPS/会话统计未改；未启动正式程序、安装驱动或操作任务计划。
+- [x] 两个运行目录 EXE 与构建哈希一致，固定桌面快捷方式及源码包已同步，283 个用户数据文件哈希保持不变。
+- 人工验证：负载升降及充电时对比外部电表；连续低/中/高负载各记录 30 秒，另选游戏做独立验证；传感器失效和休眠恢复后确认 N/A/恢复状态；观察较快响应是否产生不可接受的抖动。
+
+## v1.10.73 GamePP 统一基线验收
+
+- [x] `drawSeg()` 的标签和所有 `GameppVal` 均直接使用同一个 `y` 坐标；源码中不存在功耗专用基线、偏移或类型分支。
+- [x] Release、UI-QA `/W4 /permissive- /Zi` 编译通过，Headless QA 通过，日志无 warning/error。
+- [x] 严格 `/analyze:external- /WX` 为 0 个缺陷，23 项依赖哈希通过。
+- [x] 发布目录、测试目录、源码包和桌面固定快捷方式完成同步；同步前后 281 个配置、日志、诊断及 CSV 文件哈希一致。
+- 人工复测：GamePP 横向布局中 CPU/GPU/整机功耗与 FPS、占用、温度、网络等使用统一基线，没有额外下移。
+
+## v1.10.72 GamePP 功耗基线验收
+
+- [x] Release、UI-QA `/W4 /permissive- /Zi` 编译通过，构建日志无 warning/error；Headless QA 通过。
+- [x] Headless QA 覆盖低缩放、默认缩放、高缩放、零值和 NaN，确认功耗补偿始终为至少 1 个整数像素并随缩放增加。
+- [x] CPU/GPU 功耗及 LaptopPowerFeature 的整机、DC 输入、已知组件、电池放电使用明确功耗类型；其他 Inline 指标默认保持普通类型。
+- [x] 严格 `/analyze:external- /WX` 为 0 个缺陷，23 项依赖哈希通过；编译与分析日志没有警告。
+- [x] 发布目录、测试目录、源码包和桌面固定快捷方式完成同步；同步前后 280 个配置、日志、诊断及 CSV 文件哈希一致。
+- 人工复测：用 GamePP 横向布局确认 CPU/GPU/整机功耗与同排数字视觉基线一致；各字体预设及 Overlay 缩放下均无上下跳动。
+
+## v1.10.71 扩展配色验收
+
+- [x] Release、UI-QA `/W4 /permissive- /Zi` 编译通过，构建日志无 warning/error。
+- [x] Headless QA 验证九个配置编号、越界回退、各方案语义色互异、负载/温度阈值和无效数据灰色处理。
+- [x] 隔离 `--ui-preview` 可启动并正常关闭；设置页包含九项名称、用途说明及正常/升高/危险/功耗/网络五色预览。当前自动化环境无法读取原生窗口画面，窄窗口与高 DPI 视觉检查保留为人工项。
+- [x] 严格 `/analyze:external- /WX` 为 0 个缺陷，23 项第三方依赖哈希通过。
+- [x] 发布目录、测试目录、源码包和桌面固定快捷方式完成同步；同步前后 277 个配置、日志、诊断及 CSV 文件哈希一致。
+- 人工复测：在明暗游戏画面中切换九套方案并确认层级清楚；关闭重开后选择保持；GamePP 排列、指标顺序与采集结果不变。
+
+## v1.10.70 配色切换验收
+
+- [x] Release、UI-QA `/W4 /permissive- /Zi` 编译通过；最终日志无 warning/error。
+- [x] Headless QA 通过三种方案的负载/温度阈值边界、无效值灰色、配置枚举越界回退及原采集/报告回归测试。
+- [x] 隔离 QA 窗口实测下拉选项完整显示，默认柔和，切换青蓝/白色后预览立即变化；175% DPI 窄窗口无截断。QA 不保存生产配置，因此正式重启持久化仍需人工验证。
+- [x] 严格 `/analyze:external- /WX` 为 0 个缺陷，23 项依赖哈希通过；16 个报告/遥测/其他 Feature 业务文件与归档哈希一致。
+- [x] 两个运行目录同步相同 v1.10.70 EXE，桌面固定快捷方式已更新；9 个配置/日志/诊断文件同步前后哈希一致。
+- 人工复测：三套方案在真实 Overlay 中即时生效，关闭重开后保留选择；自定义 FPS 阈值仍生效；GamePP 排列与报告统计不变。未运行正式 Release、安装驱动或修改任务计划。
+
+## v1.10.69 动态配色验收
+
+- [x] Release `/W4 /permissive- /Zi`、UI-QA、严格 `/analyze:external- /WX` 通过；0 个分析缺陷、无编译 warning/error，23 项依赖哈希通过。日志为 `build/v1.10.69-*.log`。
+- [x] Headless QA：负载 0%、分档边界上下、100%、负数、超范围、NaN/Inf；五组温度阈值边界及 0/负数/超范围/NaN/Inf 全部通过。原有采集、会话、传感器恢复测试仍通过。
+- [x] 两个运行目录 EXE 与构建哈希一致，固定快捷方式已更新；9 个原有配置/日志/诊断文件同步前后哈希不变。
+- 修改范围为纯配色函数、GamePP 数值颜色和版本元数据；`drawSeg` 及其尺寸、顺序、输出文本未改，报告/遥测文件未改。
+- 真实游戏中的连续变色、华氏度切换以及明暗背景可读性需要人工复测；本轮不启动正式 Release。
+- 阈值用于视觉分档，不作为硬件过热诊断；高 GPU 使用率显示红色不代表硬件故障。
+
+## v1.10.68 视觉更新验收（2026-09-06）
+
+- [x] Release `/W4 /permissive- /Zi` 与 UI-QA 编译通过；Headless QA 返回 0，包含主题颜色、间距、DPI 幂等性、FPS 色阶及原有 Legacy / 会话 / 传感器回归测试。
+- [x] 最终严格 `/analyze:external- /WX` 返回 0，分析 XML 为 0 个缺陷，两个构建与分析日志无 warning/error；23 项依赖 SHA-256 全部一致。
+- [x] 隔离 `--ui-preview` 实际查看控制中心、监控项目、功耗设置、报告历史、统计表、曲线和独立报告；检查最大化与窄窗口。修正统计表零高度、报告开关裁切和版本标签列宽。
+- [x] 历史四条完整行可见；统计表展示均值、最低、最高、有效样本，N/A 不附加误导性单位；长表窄窗口允许横向滚动。
+- [x] 对修改前归档比对：16 个受保护的遥测、FeatureContext、视频检测、时钟和资源文件哈希不变；main 采集前缀和报告统计前缀内容不变。
+- [x] 两个运行目录的 EXE 与最终构建哈希一致；固定桌面快捷方式更新。9 个现有配置/日志/诊断文件在同步前后哈希一致，历史记录未删除。
+- 验证日志：`build/v1.10.68-*-final.log`；增量源码补丁：`build/modern-ui-v1.10.68.patch`（相对本轮 v1.10.67 归档，已通过反向 dry-run）。
+- 本轮未运行正式 Release，未安装驱动、变更计划任务或线上发布；隔离预览不代表实机传感器恢复测试。
+
+人工复测：
+
+1. 游戏中分别查看 GamePP、Steam、水平和垂直 Overlay，确认不同背景下可读性、指标顺序与吸顶位置。
+2. 在常用 DPI 与多显示器间缩放/移动设置窗口，检查控件与表格滚动。
+3. 切换开关、滑块和功耗分段按钮，重启正式程序后确认原配置持久化行为。
+4. 正常结束游戏后核对独立报告的数据、按钮与中文长路径。
+5. 继续执行 v1.10.67 的真实休眠唤醒及驱动热重载测试；本次仅视觉更新，不宣称这些实机问题已验收。
+
+## v1.10.67 DEBUG：传感器原生故障恢复
+
+实际日志证据（2026-09-05）：
+
+- [x] 12:40:37、12:44:47、12:44:59 Legacy ETW 会话均成功重建；这只能证明采集生命周期恢复，不等于已经验证唤醒后真实游戏 FPS。
+- [x] 两次 DX11 `0x887A0005` 设备移除后，12:45:07 LHWM `GetSensorValue` 发生 `0xC0000005`，随后错误报告 `fresh hardware snapshot applied`。
+- [x] 12:46:27、12:46:36 手动重扫后同样故障复现；枚举成功不代表实际读取可用，不能把清除隔离标记当成修复。
+
+本轮自动验收：
+
+- [x] Release 与 UI-QA 编译通过，无新增 warning/error。
+- [x] Headless QA 退出码 0，包括真实快照应用路径：正常应用、中途故障、旧代次、暂停、空快照、功耗对比故障/旧代次拒绝和重启限次策略。
+- [x] 旧 ETW golden result、FPS/1% Low、帧源切换和会话报告自动测试仍通过。
+- [x] 严格 MSVC `/analyze:external- /WX` 修改前后均为 0 个缺陷；23 项依赖 SHA-256 通过。
+- [x] 额外 Headless 携带真实测试父 PID，80ms 返回 0，父进程存活；恢复父进程旁路顺序正确。
+- [x] 编译产物、两个运行目录、源码包与固定桌面快捷方式同步；生产配置与日志哈希与归档一致。正式程序未启动。
+
+仍需人工验证：
+
+- [ ] 正常游戏 FPS、CPU/GPU 温度及功耗持续更新。
+- [ ] 休眠唤醒后 ETW 重建成功，并进入游戏核实 FPS，而不是只看会话启动日志。
+- [ ] 实际驱动重载再次触发 LHWM 原生故障时，应用只自重启一次，配置保留，传感器恢复且无重复托盘图标。
+- [ ] 若替代实例仍故障，显示恢复失败而不循环重启；普通内存/网络指标和托盘仍可用。
+- [ ] 游戏中自动恢复重启时会按原有退出逻辑刷新报告，会话可能分段；确认报告文件可读且不会因旧快照虚报功耗覆盖率。
+
+## v1.10.66 休眠后 FPS 采集恢复
+
+问题证据：
+
+- [x] 2026-09-02 18:00 休眠、20:35 唤醒后，LHWM 已成功恢复，但日志没有 ETW 重启或新帧记录。
+- [x] 运行中的程序仍报告 Legacy ETW 已选择，系统查询 `FPSOverlay_ETW` 却返回“Data Collector Set was not found”，确认内部运行标志与真实系统会话脱节。
+
+自动覆盖：
+
+- [x] ETW 恢复策略测试覆盖健康会话、会话缺失、消费者异常退出、查询失败、恢复延迟和 10 秒限频。
+- [x] 初轮 Release、UI-QA 编译通过，Headless QA 实际退出码 0。
+- [x] 最终 Release `/W4 /permissive- /Zi` 编译通过。
+- [x] 最终 UI-QA 编译与 Headless QA 通过，Headless QA 退出码 0。
+- [x] 严格 MSVC `/analyze:external- /WX` 为 0 个自有代码缺陷。
+- [x] 23 项第三方依赖 SHA-256 校验通过。
+- [x] Release `FileVersion=1.10.66.0`，SHA-256 为 `D02E42B1B549A0E25B9F2B0650314D67087C65FF538BDB30F32CFC88D6C8A5A6`；正式 Release 未启动。
+
+人工验证：
+
+- [ ] 启动游戏确认 FPS 正常，休眠至少 1 分钟后唤醒并等待约 3～8 秒，确认 FPS 自动恢复。
+- [ ] 检查日志出现 `Legacy ETW recovery scheduled/started/completed`，且无需退出 FPSOverlay 或重启 Windows。
+- [ ] 游戏运行中切换分辨率或更新显卡驱动，确认短暂断流后 FPS 自动恢复且 CPU/GPU 等其他指标不受影响。
+
+## v1.10.65 显卡驱动热更新传感器恢复
+
+自动覆盖：
+
+- [x] 恢复策略测试：正常轮询不处理，轮询达到 30 秒判定卡死并请求进程重启。
+- [x] CPU/GPU 核心温度持续无效达到 15 秒时请求重扫，60 秒限频期间不会重复重扫。
+- [x] 显示变化恢复延迟未到时不读取/重扫，延迟到期后请求重新枚举传感器。
+- [x] Release `/W4 /permissive- /Zi` 编译通过。
+- [x] `FPSOVERLAY_UI_QA` 编译通过，Headless QA 实际运行退出码 0。
+- [x] 严格 MSVC `/analyze:external- /WX` 通过，`native-analysis.xml` 为 0 个缺陷。
+- [x] 第三方依赖锁定清单的 23 个文件全部通过 SHA-256 校验。
+- [x] Release `FileVersion=1.10.65.0`，SHA-256 为 `AB872355BCAEFA151D4A11EA300ED4B6C7E07A85AB9425AAC2D0D0DCFB8F1A88`；正式 Release 未启动。
+
+人工验证：
+
+- [ ] FPSOverlay 运行时执行一次 NVIDIA/AMD/Intel 显卡驱动更新，屏幕恢复后等待约 10～30 秒，确认 CPU/GPU 温度自动恢复。
+- [ ] 检查 `fps-overlay.log` 出现 display change、automatic rescan 和 init ok，且不需要重启 Windows。
+- [ ] 驱动更新期间确认 Overlay 主循环、托盘和内存/网络等非 LHWM 指标仍可用。
+- [ ] 若厂商调用被卡住超过 30 秒，确认 FPSOverlay 只自动重启一次、配置保留且没有重复托盘图标。
+- [ ] 普通切换分辨率、连接/断开显示器后确认传感器能够恢复，Overlay 位置仍正确。
+
+## 2026-08-17 运行版本回退验证
+
+- [x] 最新版在 Legacy 模式识别到《鸣潮》`Client-Win64-Shipping.exe`，但 FPS 持续为 0；判定继续修复需要深入 ETW 生命周期调试。
+- [x] 已停止最新版进程并启动正式稳定版，启动日志、托盘和传感器初始化正常。
+- [x] 登录自启任务命令已恢复为 `当前版本\发布程序\overlay.exe`。
+- [x] 发布目录与最新版测试目录的 `overlay.exe` 哈希一致：`35EB2F64EECF86B2ED068B71796CED8FC180ABE6B19CC7817AAC3B8D552AB61A`。
+- [ ] 用户重新进入一个原本支持的游戏，确认稳定版 FPS 恢复。
+
+## 2026-08-16 战地6 PresentMon 兼容修复（未发布）
+
+自动覆盖：
+
+- [x] 使用官方 PresentMon 2.4.1 Console v2 列名回放，验证 App FPS、帧时间、GPU Busy/Wait、DisplayedTime、Present Mode 和多交换链解析。
+- [x] `DisplayedTime=NA` 的应用帧计为 dropped；重复帧、帧生成帧、重复/乱序时间戳仍按原质量规则处理。
+- [x] 双源影子模式继续以 Legacy 为正式来源；PresentMon 实验模式健康时才切换，异常时回退 Legacy。
+- [x] Headless QA 实际运行通过，退出码 0。
+- [x] 第二次实测日志确认 `bf6.exe` 目标 PID 与 Overlay host 正常，失败点为 PresentMon 在首个 CSV 样本前以代码 `6` 退出；并非游戏识别或窗口层级错误。
+- [x] PresentMon 轻量采集参数、控制台错误清洗和无 FrameType/GPU 字段回放通过；Release、UI-QA、Headless QA 和 `/analyze` 均通过，分析结果 0 缺陷。
+- [x] 第三次实测捕获完整 `access denied` 诊断；新增模式相关 DxgKrnl 互斥订阅，默认 Legacy 仍启用，PresentMon/影子模式让出。
+- [x] 第四次实测确认 PresentMon 在 `EAAntiCheat.GameServiceLauncher.exe` 阶段已成功运行；切换到 `bf6.exe` 后旧实现重建 ETW 会话才出现 `access denied`，根因锁定为受保护游戏启动后的 Provider 重启时机。
+- [x] PresentMon 改为启动时建立持续的无目标会话，PID 切换只更新本地过滤；Headless QA 验证旧 PID 样本被丢弃、新 PID 样本正常计数且聚合状态重置。
+- [x] 第五次实测日志确认持续会话在程序启动后存活，但旧 10 秒 `NoData` 看门狗在 EA 反作弊启动器没有匹配帧时主动重启；随后才出现 `access denied`。现已锁定 `Running/Starting/NoData` 均不得触发重启，`Error/TargetExited` 才可按退避策略重试。
+- [x] 四种 Overlay 布局均不再拼接帧源缩写，指标顺序和其他绘制内容未修改。
+- [x] 修改后 Release、UI-QA、Headless QA、严格 `/analyze` 和 23 项依赖哈希均通过；分析结果 0 缺陷。
+
+人工待测：
+
+- [ ] 从 `当前版本\最新版测试程序\overlay.exe` 启动，确认设置中选择“PresentMon 实验模式”，再进入《战地6》检查 FPS 恢复；设置页当前正式源应为 PresentMon。
+- [ ] 进入《战地6》后确认 Overlay 只显示 `FPS 数值`，数值后不再出现 `ETW/PM/ETW!`。
+- [ ] 检查 `fps-overlay.log` 的 `Frame source` 行：`pmState=running`、`pmSamples` 持续增长且 `pmHealthy=1`。
+- [ ] 若仍自动回退 Legacy，检查设置页状态和日志 `detail=...` 的官方错误文本，用于区分权限、ETW 资源冲突或系统状态；Overlay 本身不再显示模式缩写。
+- [ ] 用一个已知 Legacy 正常的游戏复测默认 Legacy，确认原 FPS 和 1% Low 无回归。
+
+## 2026-08-16 PresentMon 实验数据源收口（未发布）
+
+自动覆盖：
+
+- [x] 三种模式选择：Legacy 始终作为默认正式源；PresentMon 实验模式仅在状态健康、PID 匹配、FPS 有效且样本新鲜时采用；影子模式始终以 Legacy 为正式源。
+- [x] 自动回退：PresentMon 缺失、SHA-256 不符、无数据、超时、错误、目标退出、PID 不匹配和样本失效均返回 Legacy，且回退原因进入不可变快照。
+- [x] Provider 生命周期：重复配置不会重复启动；目标 PID 切换和短暂无目标只更新持续会话的本地过滤，模式切换、休眠恢复和程序退出会确定性停止并按需重启 PresentMon。
+- [x] PresentMon v2 CSV 回放覆盖多交换链、Present Mode 变化、重复/乱序时间戳、缺失字段和损坏 CSV；不依赖真实游戏。
+- [x] Fake Provider 覆盖健康切换和全部回退分支；并发读取验证已发布快照只读且不会撕裂。
+- [x] 游戏报告生命周期和持久化测试确认 Provider、PresentMon 版本、算法版本、来源样本数及回退字段写入并可重新加载。
+- [x] Legacy golden 继续锁定约 `62.5 FPS`、`62.5 1% Low` 和 `125` 个累计帧时间样本；Legacy 算法实现未修改。
+- [x] 实验模式关闭时不启动 PresentMon、不生成影子日志，产品行为保持 Legacy。
+
+最终一次完整验收：
+
+- [x] `build-msvc.bat`：Release x64 通过，`/W4 /permissive- /Zi`，日志无警告；SHA-256 `9B1DA22A34F725D30F896E1DEDBA3D4EC9FC354DD2F457203FBBE4FFAA12F56B`。
+- [x] `build-ui-qa.bat`：UI-QA 通过，日志无警告；SHA-256 `C18D1F9FFD52D060082ADD4B295F490015D3F6170CE29D1DDC010CDFEBAAD6AA`。
+- [x] `run-headless-qa.bat`：实际运行通过，退出码 0。
+- [x] `build-analyze.bat`：严格分析通过，`native-analysis.xml` 为 0 个缺陷。
+- [x] `tools/verify-dependencies.ps1`：23 个依赖文件 SHA-256 全部匹配。
+- [x] 官方 PresentMon 2.4.1 在哈希通过后执行一次 `--help` 无采集 smoke test 并正常退出；无残留 PresentMon 进程或 FPSOverlay PresentMon ETW 会话。
+- [x] 本轮未运行正式发布目录 `overlay.exe`，未安装服务/驱动，未修改权限、计划任务、自启、PawnIO、版本号、发布目录或源码 ZIP。
+
+人工待测（最多八项）：
+
+- [ ] 在真实 DX11、DX12 或 Vulkan 游戏中分别选择三种模式，核对 Overlay FPS 和设置页来源/降级状态；Overlay 不应显示来源缩写。
+- [ ] PresentMon 实验模式运行中移走或篡改依赖副本，确认下次启动显示哈希失败并稳定回退 `ETW!`。
+- [ ] 游戏切桌面再返回、从一个游戏切到另一个游戏，确认 PID 切换正确且不会重复弹出报告。
+- [ ] 正常结束游戏，核对独立报告窗口和 CSV 中的 Provider、PresentMon 版本、算法版本及回退信息。
+- [ ] 强制结束 PresentMon 子进程，确认 Overlay 不消失、FPS 自动回退 Legacy，随后可按重试策略恢复。
+- [ ] 游戏中休眠再唤醒，确认无残留 PresentMon 进程/ETW 会话，Overlay、托盘和报告会话继续正常。
+- [ ] 在带反作弊及多交换链/帧生成游戏中核对 Present Mode、App FPS 与 Displayed FPS 的兼容性。
+- [ ] 完成一次长时运行，确认内存和队列有界、影子日志遵守 64 MiB/两小时上限且退出无残留进程。
+
+## 2026-08-12 第二阶段 A 帧遥测验证（未发布）
+
+修改前回归基线：
+
+- Release：通过，`/W4 /permissive- /Zi` 无警告。
+- UI-QA：通过，`/W4 /permissive- /Zi` 无警告。
+- Headless QA：通过，退出码 0；既有 FPS/1% Low/会话状态机/报告统计测试正常。
+- 严格 `/analyze:external- /WX`：通过，自有代码 0 缺陷。
+
+修改后自动验证：
+
+- `tools/verify-dependencies.ps1`：通过，23 个依赖文件哈希一致，含官方 PresentMon executable 与 MIT license。
+- `build-msvc.bat`：通过；Release x64 无警告，只输出到源码树 `build/overlay`。
+- `build-ui-qa.bat`：通过；`overlay_uiqa_v1.10.64.exe` 无警告。
+- `run-headless-qa.bat`：通过，实际退出码 0。
+- `build-analyze.bat`：通过；曾发现并修复 PresentMon reader 16.7 KiB 栈缓冲，改为可复用动态缓冲后自有代码 0 缺陷。
+- `build-analyze.bat --include-external`：3 项，全部仍来自 Windows SDK 10.0.26100（`ws2tcpip.h` 两项、`winreg.h` 一项）；与第一阶段修改后基线一致，自有代码未新增告警。
+
+新增 Headless 覆盖：
+
+- Provider 启停、PID 切换、无数据、错误、恢复与目标退出状态。
+- Legacy 16ms DXGI golden：`62.5 FPS`、`62.5 1% Low`、`125` 个累计帧时间样本；30 秒事件断档后 FPS 清零。
+- 官方 v2 CSV 离线回放：多交换链、Present Mode 变化、DisplayedTime 缺失、重复帧、XeSS-FG 生成帧和缺失必需列。
+- 重复/乱序时间戳质量标记，丢弃/重复计数与有界诊断队列。
+- PresentMon executable 缺失时安全降级，Legacy official Snapshot 保持可用。
+- 实验开关关闭等价路径：Snapshot 无 shadow，正式 FPS 仍为 Legacy golden 输出。
+- `SelectOfficialFrameSnapshot` 始终选择 Legacy，保证会话报告不使用影子数据。
+- 不可变 Snapshot 的单发布者/并发读取 20000 次压力测试。
+
+边界与人工待测：
+
+- 本轮未运行正式发布目录 `overlay.exe`，也未执行 vendored PresentMon；因此没有真实游戏的新旧采集误差数据，只有离线回放和确定性算法结果。
+- 需要使用本地 UI-QA/开发构建手动开启影子模式，覆盖 DX9/11/12、Vulkan/OpenGL、多交换链、窗口/无边框/独占、切桌面、两个游戏切换、崩溃、休眠恢复和反作弊环境。
+- 至少补做一场 8 小时有界内存与退出测试；检查无遗留 PresentMon 进程/ETW session，JSONL 不超过 64 MiB/两小时，正式 Overlay 与报告数值不受影响。
+- 未安装驱动或服务，未创建/删除/协调计划任务，未写 Headless 生产配置或生产注册表，未修改发布目录、源码 ZIP 或线上 Release。
+
+## 2026-08-12 未发布工程整改验证
+
+范围：只验证代码正确性、无副作用 Headless QA、构建与静态分析；正式版本仍为 `v1.10.64`，未同步发布目录或源码 ZIP。
+
+自动验证结果：
+
+- `powershell -File tools/verify-dependencies.ps1`：通过，21 个参与构建或随程序分发的依赖文件哈希一致。
+- `build-msvc.bat`：通过；Release x64 使用 `/W4 /permissive- /Zi`，无编译警告，输出仅位于源码树 `build/overlay`。
+- `build-ui-qa.bat`：通过；`overlay_uiqa_v1.10.64.exe` 使用 `/W4 /permissive- /Zi`，无编译警告。
+- `run-headless-qa.bat`：通过，实际进程退出码为 0。
+- `build-analyze.bat`：通过；自有代码启用 `/analyze:external- /WX`，分析 XML 为空缺陷集。
+- 与修改前相同的未过滤 `/analyze`：修改前 24 项，其中自有代码 21 项、Windows SDK 3 项；修改后 3 项，全部来自 Windows SDK 10.0.26100，自有代码为 0 项。
+- 本机未安装标准目录版 Visual Studio，以上编译通过一次性 `FPSOVERLAY_VCVARS` 指向现有便携 x64 工具链；构建脚本和仓库文档中未保留该个人绝对路径。CI 使用 `vswhere` 探测 GitHub Windows runner 的标准 Visual Studio。
+
+Headless QA 覆盖：
+
+- 注册表字符串的空指针、零容量、错误类型、超长长度和缺少 NUL 终止。
+- WMI 成功、无结果、失败、`WBEM_S_TIMEDOUT`，以及允许的 `RPC_E_TOO_LATE`。
+- `GetMessageTime` 低 32 位跨 49 天回绕的队列延迟计算。
+- FPS 平均/最低/最高、逐秒样本 1% Low、帧时间 1% Low、梯形功耗积分和直方图增量合并。
+- 会话候选稳定、排除/丢弃、后台目标丢失、休眠恢复、PID 切换、关闭功能和自动打开条件。
+
+副作用检查：
+
+- Headless 入口位于单例互斥体、`LoadConfig`、日志、`FeatureRegistry::Init`、`ReconcileAutoLaunchTask`、PawnIO 检查和窗口注册之前。
+- 未运行正式发布目录的 `overlay.exe`，未安装驱动，未创建/删除/协调计划任务，未写生产配置或生产注册表项。
+- 未修改 `src/version.h`、Release/QA manifest、当前发布目录、`源代码.zip` 或 GitHub Release。
+
+仍需后续人工验证：真实 WMI 服务失败、Windows 休眠唤醒、长时间游戏会话和设置窗口交互不适合在无副作用 Headless 模式中模拟；本轮只完成编译、纯逻辑特征测试和静态分析基线。
+
 日期：2026-06-17
 
 本轮目标：做一次本地自用收口，并新增 `LaptopPowerFeature` 笔记本总功耗检测功能。原则是小范围修改、保持可编译、不引入联网和强制驱动流程。

@@ -4,38 +4,9 @@ REM Builds the project using Visual Studio Build Tools
 
 setlocal
 
-REM Find vcvars64.bat
-set "VCVARS="
-set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-if exist "%VSWHERE%" (
-    for /f "usebackq tokens=*" %%I in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
-        if exist "%%I\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%%I\VC\Auxiliary\Build\vcvars64.bat"
-    )
-)
-if not "%VCVARS%"=="" (
-    REM Found by vswhere.
-) else if exist "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-) else if exist "C:\Users\ROG\Documents\Codex\2026-06-16\https-github-com-aneeskhan47-fps-overlay\work\msvc\setup_x64.bat" (
-    set "VCVARS=C:\Users\ROG\Documents\Codex\2026-06-16\https-github-com-aneeskhan47-fps-overlay\work\msvc\setup_x64.bat"
-) else if exist "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-) else if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
-) else if exist "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
-) else if exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-)
-
-if "%VCVARS%"=="" (
-    echo ERROR: Could not find Visual Studio vcvars64.bat
-    echo Please install Visual Studio Build Tools with C++ workload
-    exit /b 1
-)
-
 echo Setting up Visual Studio environment...
-call "%VCVARS%"
+call "tools\setup-msvc.bat"
+if errorlevel 1 exit /b 1
 
 REM Keep both embedded manifests synchronized with src\version.h.
 powershell -NoProfile -Command ^
@@ -68,7 +39,14 @@ if %ERRORLEVEL% EQU 0 (
         /DNDEBUG /D_WINDOWS ^
         /I"libs\imgui" /I"libs\imgui\backends" /I"libs\lhwm" ^
         /Fo"build\obj\Release\\" ^
+        "src\HeadlessQa.cpp" ^
         "src\main.cpp" ^
+        "src\telemetry\FrameProvider.cpp" ^
+        "src\telemetry\FrameTelemetryCoordinator.cpp" ^
+        "src\telemetry\LegacyEtwFrameProvider.cpp" ^
+        "src\telemetry\PresentMonFrameProvider.cpp" ^
+        "src\telemetry\TelemetrySnapshot.cpp" ^
+        "src\Win32Support.cpp" ^
         "features\FeatureRegistry.cpp" ^
         "features\GameSessionReportFeature.cpp" ^
         "features\LaptopPowerFeature.cpp" ^
@@ -83,7 +61,14 @@ if %ERRORLEVEL% EQU 0 (
     if errorlevel 1 exit /b 1
     link /nologo /OUT:"build\overlay\overlay.exe" /SUBSYSTEM:WINDOWS ^
         /OPT:REF /OPT:ICF /LTCG /MANIFEST:NO /DEBUG:FULL /IGNORE:4099 /PDB:"build\overlay\overlay.pdb" ^
+        "build\obj\Release\HeadlessQa.obj" ^
         "build\obj\Release\main.obj" ^
+        "build\obj\Release\FrameProvider.obj" ^
+        "build\obj\Release\FrameTelemetryCoordinator.obj" ^
+        "build\obj\Release\LegacyEtwFrameProvider.obj" ^
+        "build\obj\Release\PresentMonFrameProvider.obj" ^
+        "build\obj\Release\TelemetrySnapshot.obj" ^
+        "build\obj\Release\Win32Support.obj" ^
         "build\obj\Release\FeatureRegistry.obj" ^
         "build\obj\Release\GameSessionReportFeature.obj" ^
         "build\obj\Release\LaptopPowerFeature.obj" ^
@@ -134,6 +119,11 @@ if exist "libs\lhwm\LibreHardwareMonitorLib.dll" (
     copy /Y "libs\lhwm\LibreHardwareMonitorLib.dll" "build\overlay\" >nul
     echo   - LibreHardwareMonitorLib.dll copied
 )
+if exist "libs\presentmon\PresentMon-2.4.1-x64.exe" (
+    copy /Y "libs\presentmon\PresentMon-2.4.1-x64.exe" "build\overlay\" >nul
+    copy /Y "libs\presentmon\LICENSE.txt" "build\overlay\PresentMon-LICENSE.txt" >nul
+    echo   - optional PresentMon experimental/shadow collector copied
+)
 
 REM Clean up intermediate files (obj folder)
 echo Cleaning up intermediate files...
@@ -152,6 +142,7 @@ echo Required files in build\overlay:
 echo   - overlay.exe
 echo   - lhwm-wrapper.dll (for LHWM support)
 echo   - LibreHardwareMonitorLib.dll (for LHWM support)
+echo   - PresentMon-2.4.1-x64.exe (optional experimental/shadow source)
 echo.
 echo Run as Administrator for full functionality.
 

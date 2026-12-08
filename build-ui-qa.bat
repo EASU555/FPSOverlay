@@ -1,35 +1,8 @@
 @echo off
 setlocal
 
-set "VCVARS="
-set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-if exist "%VSWHERE%" (
-    for /f "usebackq tokens=*" %%I in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
-        if exist "%%I\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%%I\VC\Auxiliary\Build\vcvars64.bat"
-    )
-)
-if not "%VCVARS%"=="" (
-    REM Found by vswhere.
-) else if exist "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-) else if exist "C:\Users\ROG\Documents\Codex\2026-06-16\https-github-com-aneeskhan47-fps-overlay\work\msvc\setup_x64.bat" (
-    set "VCVARS=C:\Users\ROG\Documents\Codex\2026-06-16\https-github-com-aneeskhan47-fps-overlay\work\msvc\setup_x64.bat"
-) else if exist "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-) else if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
-) else if exist "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
-) else if exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-)
-
-if "%VCVARS%"=="" (
-    echo ERROR: Could not find an x64 MSVC toolchain.
-    exit /b 1
-)
-
-call "%VCVARS%"
+call "tools\setup-msvc.bat"
+if errorlevel 1 exit /b 1
 
 REM Keep both embedded manifests synchronized with src\version.h.
 powershell -NoProfile -Command ^
@@ -59,7 +32,14 @@ cl /nologo /c /std:c++20 /utf-8 /O2 /GL /Gy /Oi /sdl /EHsc /MD /W4 /permissive- 
     /DNDEBUG /D_WINDOWS /DFPSOVERLAY_UI_QA ^
     /I"libs\imgui" /I"libs\imgui\backends" /I"libs\lhwm" ^
     /Fo"build\obj\QA\\" ^
+    "src\HeadlessQa.cpp" ^
     "src\main.cpp" ^
+    "src\telemetry\FrameProvider.cpp" ^
+    "src\telemetry\FrameTelemetryCoordinator.cpp" ^
+    "src\telemetry\LegacyEtwFrameProvider.cpp" ^
+    "src\telemetry\PresentMonFrameProvider.cpp" ^
+    "src\telemetry\TelemetrySnapshot.cpp" ^
+    "src\Win32Support.cpp" ^
     "features\FeatureRegistry.cpp" ^
     "features\GameSessionReportFeature.cpp" ^
     "features\LaptopPowerFeature.cpp" ^
@@ -75,7 +55,14 @@ if errorlevel 1 exit /b 1
 
 link /nologo /OUT:"build\qa\%QA_OUTPUT%" /SUBSYSTEM:WINDOWS ^
     /OPT:REF /OPT:ICF /LTCG /MANIFEST:NO /DEBUG:FULL /IGNORE:4099 /PDB:"build\qa\overlay_uiqa.pdb" ^
+    "build\obj\QA\HeadlessQa.obj" ^
     "build\obj\QA\main.obj" ^
+    "build\obj\QA\FrameProvider.obj" ^
+    "build\obj\QA\FrameTelemetryCoordinator.obj" ^
+    "build\obj\QA\LegacyEtwFrameProvider.obj" ^
+    "build\obj\QA\PresentMonFrameProvider.obj" ^
+    "build\obj\QA\TelemetrySnapshot.obj" ^
+    "build\obj\QA\Win32Support.obj" ^
     "build\obj\QA\FeatureRegistry.obj" ^
     "build\obj\QA\GameSessionReportFeature.obj" ^
     "build\obj\QA\LaptopPowerFeature.obj" ^
@@ -96,6 +83,8 @@ if errorlevel 1 exit /b 1
 
 copy /Y "libs\lhwm\lhwm-wrapper.dll" "build\qa\" >nul
 copy /Y "libs\lhwm\LibreHardwareMonitorLib.dll" "build\qa\" >nul
+copy /Y "libs\presentmon\PresentMon-2.4.1-x64.exe" "build\qa\" >nul
+copy /Y "libs\presentmon\LICENSE.txt" "build\qa\PresentMon-LICENSE.txt" >nul
 echo QA build complete: build\qa\%QA_OUTPUT%
 
 endlocal

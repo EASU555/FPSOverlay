@@ -1,5 +1,8 @@
 #include "LaptopPowerFeature.h"
 
+#include "../src/Win32Support.h"
+#include "../src/MonotonicClock.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -8,6 +11,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <memory>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -115,18 +119,44 @@ static float ApplyG815OutletCalibration(float internalEstimateW)
     return internalEstimateW * kG815OutletScale + kG815OutletOffsetW;
 }
 
+static bool ValidPowerReading(float value)
+{
+    return std::isfinite(value) && value > 1.0f;
+}
+
+static float FiniteClamp(float value, float low, float high, float fallback)
+{
+    return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
+}
+
+static bool FusionSensorsStale(const FeatureContext& context)
+{
+    const bool comparisonFresh = context.hasPowerSensorSample &&
+        context.powerSensorSampleAgeMs <= 1500ULL;
+    return context.hardwareSensorDataStale && !comparisonFresh;
+}
+
+// Preserve the calibrated 250ms response while measuring decay in elapsed time.
+static float TimedBlendAlpha(float referenceAlpha, float elapsedSeconds)
+{
+    if (!std::isfinite(elapsedSeconds) || elapsedSeconds <= 0.0f)
+        return 0.0f;
+    return -std::expm1(std::log1p(-referenceAlpha) * elapsedSeconds / 0.25f);
+}
+
 static float EstimateSmoothingAlpha(float baseAlpha,
                                     float rawValue,
                                     float smoothedValue,
-                                    bool fastTransientResponse)
+                                    bool fastTransientResponse,
+                                    float elapsedSeconds = 0.25f)
 {
     float alpha = baseAlpha;
     const float delta = std::fabs(rawValue - smoothedValue);
     if (fastTransientResponse) {
         if (delta >= kG815FastTransitionW)
-            alpha = (std::max)(alpha, kG815FastTransitionAlpha);
+            alpha = (std::max)(alpha, TimedBlendAlpha(kG815FastTransitionAlpha, elapsedSeconds));
         else if (delta >= kG815MediumTransitionW)
-            alpha = (std::max)(alpha, kG815MediumTransitionAlpha);
+            alpha = (std::max)(alpha, TimedBlendAlpha(kG815MediumTransitionAlpha, elapsedSeconds));
         return alpha;
     }
 
@@ -152,40 +182,48 @@ static FusionEstimate BuildFusionEstimate(const FeatureContext& context)
     FusionEstimate out;
     const bool g815 = context.isRogStrixG815LR;
 
-    float cpuPackage = context.hasCpuPackagePower
+    const bool hasCpu = context.hasCpuPackagePower && ValidPowerReading(context.cpuPackagePowerW);
+    const bool hasPlatform = context.hasCpuPlatformPower && ValidPowerReading(context.cpuPlatformPowerW);
+    const bool hasMemory = context.hasCpuMemoryPower && ValidPowerReading(context.cpuMemoryPowerW);
+    const bool hasDiscrete = context.hasDiscreteGpuPower && ValidPowerReading(context.discreteGpuPowerW);
+    const bool hasGpu = context.hasGpuPower && context.gpuPowerIsDiscrete && ValidPowerReading(context.gpuPowerW);
+    if (FusionSensorsStale(context) || (!hasCpu && !hasPlatform && !hasDiscrete && !hasGpu))
+        return out;
+
+    float cpuPackage = hasCpu
         ? context.cpuPackagePowerW
         : 0.0f;
-    if (cpuPackage <= 0.0f && context.cpuUsage > 0.0f)
-        cpuPackage = 4.0f + context.cpuUsage * 1.35f;
+    if (cpuPackage <= 0.0f)
+        cpuPackage = 4.0f + FiniteClamp(context.cpuUsage, 0.0f, 100.0f, 0.0f) * 1.35f;
 
     bool platformDomainUsed = false;
     out.cpuSocW = cpuPackage;
-    if (context.hasCpuPlatformPower && context.cpuPlatformPowerW >= cpuPackage * 0.85f) {
+    if (hasPlatform && context.cpuPlatformPowerW >= cpuPackage * 0.85f) {
         out.cpuSocW = (std::max)(cpuPackage, context.cpuPlatformPowerW);
         platformDomainUsed = true;
     }
 
     const float ramLoad = context.ramTotalGb > 0.0f
-        ? std::clamp(context.ramUsedGb / context.ramTotalGb, 0.0f, 1.0f)
+        ? FiniteClamp(context.ramUsedGb / context.ramTotalGb, 0.0f, 1.0f, 0.5f)
         : 0.5f;
     if (!platformDomainUsed) {
-        out.memoryW = context.hasCpuMemoryPower
+        out.memoryW = hasMemory
             ? context.cpuMemoryPowerW
             : (g815 ? 1.25f + 2.35f * std::pow(ramLoad, 1.2f)
-                    : 1.5f + context.ramTotalGb * 0.06f + ramLoad);
+                    : 1.5f + FiniteClamp(context.ramTotalGb, 0.0f, 4096.0f, 0.0f) * 0.06f + ramLoad);
     }
 
-    if (context.hasDiscreteGpuPower) {
+    if (hasDiscrete) {
         out.gpuW = context.discreteGpuPowerW;
-    } else if (context.hasGpuPower && context.gpuPowerIsDiscrete) {
+    } else if (hasGpu) {
         out.gpuW = context.gpuPowerW;
-    } else if (context.gpuUsage > 1.0f) {
-        out.gpuW = 5.0f + context.gpuUsage * 1.30f;
+    } else if (context.hasGpuUsage && context.gpuPowerIsDiscrete && context.gpuUsage > 1.0f) {
+        out.gpuW = 5.0f + FiniteClamp(context.gpuUsage, 0.0f, 100.0f, 0.0f) * 1.30f;
     }
 
-    const float brightness = std::clamp(
+    const float brightness = FiniteClamp(
         context.hasDisplayBrightness ? context.displayBrightnessPercent : 50.0f,
-        0.0f, 100.0f) / 100.0f;
+        0.0f, 100.0f, 50.0f) / 100.0f;
     // BOE NE180QDM-NZC: 18-inch 2560x1600, 240Hz, 500-nit IPS.
     out.screenW = g815
         ? 2.8f + 7.4f * std::pow(brightness, 1.35f)
@@ -198,15 +236,15 @@ static FusionEstimate BuildFusionEstimate(const FeatureContext& context)
 
     if (g815 && context.diskCount >= 2) {
         // Installed drives: SK hynix PC801 1TB + WD Blue SN570 1TB.
-        const float activity = std::clamp(context.diskActivityPercent / 200.0f, 0.0f, 1.0f);
+        const float activity = FiniteClamp(context.diskActivityPercent / 200.0f, 0.0f, 1.0f, 0.0f);
         out.storageW = 0.25f + 10.8f * std::pow(activity, 0.75f);
     } else {
         const float denominator = (std::max)(1, context.diskCount) * 100.0f;
-        const float activity = std::clamp(context.diskActivityPercent / denominator, 0.0f, 1.0f);
+        const float activity = FiniteClamp(context.diskActivityPercent / denominator, 0.0f, 1.0f, 0.0f);
         out.storageW = (std::max)(1, context.diskCount) * (0.18f + 4.5f * activity);
     }
 
-    const float networkLoad = std::clamp(context.networkUtilizationPercent / 100.0f, 0.0f, 1.0f);
+    const float networkLoad = FiniteClamp(context.networkUtilizationPercent / 100.0f, 0.0f, 1.0f, 0.0f);
     out.networkW = (g815 ? 0.45f : 0.35f) + (g815 ? 1.9f : 1.4f) * std::pow(networkLoad, 0.65f);
     // G815LR fixed platform: PCH/EC, audio, keyboard, camera, USB and Aura lighting.
     out.boardW = g815 ? 5.2f : 5.8f;
@@ -217,19 +255,97 @@ static FusionEstimate BuildFusionEstimate(const FeatureContext& context)
     out.totalW = coreRailW + out.screenW + out.fanW + out.storageW +
                  out.networkW + out.boardW + out.conversionLossW;
     out.confidence = g815 ? 45 : 20;
-    out.confidence += context.hasCpuPackagePower ? 18 : 5;
-    out.confidence += context.hasDiscreteGpuPower ? 15 : (context.hasGpuPower ? 8 : 3);
-    out.confidence += (context.hasCpuPlatformPower || context.hasCpuMemoryPower) ? 4 : 0;
-    out.confidence += context.hasDisplayBrightness ? 5 : 0;
+    out.confidence += hasCpu ? 18 : 5;
+    out.confidence += hasDiscrete ? 15 : (hasGpu ? 8 : 3);
+    out.confidence += (hasPlatform || hasMemory) ? 4 : 0;
+    out.confidence += context.hasDisplayBrightness && std::isfinite(context.displayBrightnessPercent) ? 5 : 0;
     out.confidence += (context.cpuFanRpm > 0.0f || context.gpuFanRpm > 0.0f) ? 4 : 0;
     out.confidence += context.diskCount > 0 ? 4 : 0;
     out.confidence += context.networkUtilizationPercent >= 0.0f ? 2 : 0;
     out.confidence = std::clamp(out.confidence, 0, 95);
+    if ((!hasCpu && !platformDomainUsed) || (!hasDiscrete && !hasGpu))
+        out.confidence = (std::min)(out.confidence, 55);
     out.valid = std::isfinite(out.totalW) && out.totalW > 1.0f;
     return out;
 }
 
 } // namespace
+
+#if defined(FPSOVERLAY_UI_QA)
+bool LaptopPowerFeature::RunHeadlessSelfTests()
+{
+    if (!RunG815PowerModelSelfTest())
+        return false;
+    auto context = std::make_unique<FeatureContext>();
+    context->isRogStrixG815LR = true;
+    if (BuildFusionEstimate(*context).valid)
+        return false;
+    context->hasCpuPackagePower = true;
+    context->cpuPackagePowerW = 40.0f;
+    context->hasDiscreteGpuPower = true;
+    context->discreteGpuPowerW = 100.0f;
+    context->ramTotalGb = 32.0f;
+    context->ramUsedGb = 16.0f;
+    const auto healthy = BuildFusionEstimate(*context);
+    if (!healthy.valid || healthy.totalW <= 140.0f)
+        return false;
+    context->hardwareSensorDataStale = true;
+    if (BuildFusionEstimate(*context).valid)
+        return false;
+    context->hasPowerSensorSample = true;
+    context->powerSensorSampleAgeMs = 200;
+    if (!BuildFusionEstimate(*context).valid)
+        return false;
+    context->powerSensorSampleAgeMs = 1501;
+    if (BuildFusionEstimate(*context).valid)
+        return false;
+    context->hardwareSensorDataStale = false;
+    context->discreteGpuPowerW = std::numeric_limits<float>::quiet_NaN();
+    context->hasGpuUsage = true;
+    context->gpuUsage = 100.0f;
+    context->gpuPowerIsDiscrete = false;
+    const auto integrated = BuildFusionEstimate(*context);
+    if (!integrated.valid || integrated.gpuW != 0.0f || integrated.confidence > 55)
+        return false;
+    context->cpuPackagePowerW = std::numeric_limits<float>::infinity();
+    if (BuildFusionEstimate(*context).valid)
+        return false;
+    context->cpuPackagePowerW = 40.0f;
+    context->discreteGpuPowerW = 100.0f;
+    context->hasDisplayBrightness = true;
+    context->displayBrightnessPercent = std::numeric_limits<float>::quiet_NaN();
+    context->diskActivityPercent = std::numeric_limits<float>::infinity();
+    context->networkUtilizationPercent = -1.0f;
+    context->ramUsedGb = std::numeric_limits<float>::quiet_NaN();
+    if (!BuildFusionEstimate(*context).valid)
+        return false;
+
+    // Equal elapsed time must give equal steady-filter decay across update rates.
+    LaptopPowerFeature slow;
+    LaptopPowerFeature fast;
+    slow.SmoothEstimate(100, EstimateSource::Fusion, 1000, true, true, false);
+    fast.SmoothEstimate(100, EstimateSource::Fusion, 1000, true, true, false);
+    const float slowResult = slow.SmoothEstimate(110, EstimateSource::Fusion, 3000, true, false, false);
+    float fastResult = 0;
+    for (unsigned long long tick = 1250; tick <= 3000; tick += 250)
+        fastResult = fast.SmoothEstimate(110, EstimateSource::Fusion, tick, true, false, false);
+    if (std::fabs(slowResult - fastResult) > 0.001f)
+        return false;
+    if (slow.SmoothEstimate(50, EstimateSource::DirectSystem, 3100, true, false, false) != 50 ||
+        slow.SmoothEstimate(80, EstimateSource::DirectSystem, 31000, true, false, false) != 80 ||
+        slow.SmoothEstimate(60, EstimateSource::DirectSystem, 30000, true, false, false) != 60)
+        return false;
+    slow.SmoothEstimate(100, EstimateSource::Fusion, 32000, true, true, true);
+    const float rise = slow.SmoothEstimate(200, EstimateSource::Fusion, 34000, true, false, true);
+    const float fall = slow.SmoothEstimate(100, EstimateSource::Fusion, 36000, true, false, true);
+    if (rise < 199.9f || rise > 200.0f || fall < 100.0f || fall > 100.1f)
+        return false;
+    slow.smoothSeconds_ = 0;
+    if (slow.SmoothEstimate(123, EstimateSource::Fusion, 36250, true, false, true) != 123)
+        return false;
+    return true;
+}
+#endif
 
 void LaptopPowerFeature::Init()
 {
@@ -387,7 +503,9 @@ float LaptopPowerFeature::SmoothEstimate(float rawValue,
     if (!ValidLaptopPower(rawValue))
         return 0.0f;
 
-    if (smoothSeconds_ <= 0 || reset || !hasSmoothedPower_) {
+    const auto elapsedMs = fpsoverlay::time::ElapsedMs(now, lastSmoothTick_);
+    if (smoothSeconds_ <= 0 || reset || !hasSmoothedPower_ ||
+        source != smoothedSource_ || now < lastSmoothTick_ || elapsedMs > 15000ULL) {
         smoothedPowerW_ = rawValue;
         hasSmoothedPower_ = true;
         smoothedSource_ = source;
@@ -399,18 +517,15 @@ float LaptopPowerFeature::SmoothEstimate(float rawValue,
         return smoothedPowerW_;
 
     const float elapsedSeconds = lastSmoothTick_ > 0
-        ? (float)(now - lastSmoothTick_) / 1000.0f
+        ? (float)elapsedMs / 1000.0f
         : (float)samplingMs_ / 1000.0f;
-    float alpha = std::clamp(
-        elapsedSeconds / (float)(std::max)(1, smoothSeconds_),
-        0.05f, 1.0f);
+    const float referenceAlpha = 0.25f / static_cast<float>((std::max)(1, smoothSeconds_));
+    float alpha = TimedBlendAlpha(referenceAlpha, elapsedSeconds);
 
     // Preserve small-noise smoothing, but let the calibrated G815LR model follow
     // real load transitions before the five-second filter creates visible lag.
     alpha = EstimateSmoothingAlpha(
-        alpha, rawValue, smoothedPowerW_, fastTransientResponse);
-    if (source != smoothedSource_)
-        alpha = (std::min)(alpha, 0.50f);
+        alpha, rawValue, smoothedPowerW_, fastTransientResponse, elapsedSeconds);
 
     smoothedPowerW_ += (rawValue - smoothedPowerW_) * alpha;
     smoothedSource_ = source;
@@ -623,12 +738,12 @@ void LaptopPowerFeature::Update(FeatureContext& context)
 
     ApplyCompletedBatteryPoll();
 
-    const bool hasDirectSystemPower = context.hasEstimatedSystemPower &&
+    const bool hasDirectSystemPower = context.hasEstimatedSystemPower && !context.systemPowerEstimated &&
                                       ValidLaptopPower(context.estimatedSystemPowerW);
     const float directSystemPowerW = hasDirectSystemPower
         ? context.estimatedSystemPowerW
         : 0.0f;
-    const unsigned long long now = GetTickCount64();
+    const unsigned long long now = fpsoverlay::time::MonotonicNowMs();
     bool powerStateChanged = false;
 
     if (!hasLastAcState_ || lastAcOnline_ != context.acOnline) {
@@ -803,7 +918,8 @@ void LaptopPowerFeature::Update(FeatureContext& context)
     if (sampleDue)
         lastModelSampleTick_ = now;
 
-    if (sampleDue && fusion.valid && ValidLaptopPower(calibrationReferenceW)) {
+    // DC/battery measurements cannot train an AC outlet calibration residual.
+    if (sampleDue && !useG815OutletCalibration && fusion.valid && ValidLaptopPower(calibrationReferenceW)) {
         CalibrationState& calibration = CalibrationForPowerState(context.acOnline);
         UpdateFusionCalibration(calibration, calibrationReferenceW, fusionReferenceW);
         if (rawSource == EstimateSource::Fusion) {
@@ -831,6 +947,9 @@ void LaptopPowerFeature::Update(FeatureContext& context)
     lastRawSource_ = rawSource;
 
     if (rawSource == EstimateSource::None || !ValidLaptopPower(rawPowerW)) {
+        hasSmoothedPower_ = false;
+        smoothedSource_ = EstimateSource::None;
+        lastSmoothTick_ = 0;
         context.hasEstimatedSystemPower = false;
         context.estimatedSystemPowerW = 0.0f;
         context.systemPowerEstimated = false;
@@ -896,13 +1015,13 @@ bool LaptopPowerFeature::StartComparisonRecording()
         return true;
 
     comparisonError_[0] = '\0';
-    wchar_t exePath[32768] = {};
-    const DWORD exeLength =
-        GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath));
-    if (exeLength == 0 || exeLength >= ARRAYSIZE(exePath)) {
+    fpsoverlay::win32::Win32Status modulePathStatus;
+    const std::wstring exePath =
+        fpsoverlay::win32::GetModuleFilePath(&modulePathStatus);
+    if (exePath.empty()) {
         snprintf(comparisonError_, sizeof(comparisonError_),
                  "无法读取程序目录，错误码 %lu",
-                 (unsigned long)GetLastError());
+                 static_cast<unsigned long>(modulePathStatus.value));
         return false;
     }
 
@@ -1204,11 +1323,11 @@ void LaptopPowerFeature::DrawOverlay(const FeatureContext& context)
     ImGui::Spacing();
     ImGui::Separator();
     if (context.batteryDischargePowerW > 10.0f) {
-        ImGui::TextColored(ImVec4(1.0f, 0.18f, 0.12f, 1.0f),
+        ImGui::TextColored(SettingsUi::Danger(),
                            "警告：电池辅助供电 %.1fW",
                            context.batteryDischargePowerW);
     } else {
-        ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.18f, 1.0f),
+        ImGui::TextColored(SettingsUi::Warning(),
                            "电池辅助供电 %.1fW",
                            context.batteryDischargePowerW);
     }
@@ -1303,43 +1422,39 @@ bool LaptopPowerFeature::DrawSettings(FeatureContext& context)
     SettingsUi::Subsection("悬浮窗显示", "选择要加入现有横向状态栏的功耗指标");
     if (ImGui::BeginTable("##power_display_grid", 2, ImGuiTableFlags_SizingStretchSame)) {
         ImGui::TableNextColumn();
-        changed |= ImGui::Checkbox("DC 实时输入", &showDcInputPower_);
+        changed |= SettingsUi::CheckboxRow("DC 实时输入", &showDcInputPower_);
         ImGui::TableNextColumn();
-        changed |= ImGui::Checkbox("整机功耗", &showSystemPower_);
+        changed |= SettingsUi::CheckboxRow("整机功耗", &showSystemPower_);
         ImGui::TableNextColumn();
-        changed |= ImGui::Checkbox("已知组件功耗", &showKnownComponentsPower_);
+        changed |= SettingsUi::CheckboxRow("已知组件功耗", &showKnownComponentsPower_);
         ImGui::TableNextColumn();
-        changed |= ImGui::Checkbox("电池放电功耗", &showBatteryDischargePower_);
+        changed |= SettingsUi::CheckboxRow("电池放电功耗", &showBatteryDischargePower_);
         ImGui::TableNextColumn();
-        changed |= ImGui::Checkbox("电池电量与供电状态", &showBatteryStatus_);
+        changed |= SettingsUi::CheckboxRow("电池电量与供电状态", &showBatteryStatus_);
         ImGui::EndTable();
     }
-    changed |= ImGui::Checkbox("仅游戏中显示功耗项", &onlyShowPowerItemsInGame_);
+    changed |= SettingsUi::CheckboxRow("仅游戏中显示功耗项", &onlyShowPowerItemsInGame_);
     ImGui::BeginDisabled(!onlyShowPowerItemsInGame_);
     ImGui::Indent(18.0f);
     SettingsUi::Muted("未识别到游戏时仍显示");
     if (ImGui::BeginTable("##non_game_power_grid", 3, ImGuiTableFlags_SizingStretchSame)) {
         ImGui::TableNextColumn();
-        changed |= ImGui::Checkbox("整机##non_game", &nonGameShowSystemPower_);
+        changed |= SettingsUi::CheckboxRow("整机##non_game", &nonGameShowSystemPower_);
         ImGui::TableNextColumn();
-        changed |= ImGui::Checkbox("已知组件##non_game", &nonGameShowKnownComponentsPower_);
+        changed |= SettingsUi::CheckboxRow("已知组件##non_game", &nonGameShowKnownComponentsPower_);
         ImGui::TableNextColumn();
-        changed |= ImGui::Checkbox("电池放电##non_game", &nonGameShowBatteryDischargePower_);
+        changed |= SettingsUi::CheckboxRow("电池放电##non_game", &nonGameShowBatteryDischargePower_);
         ImGui::EndTable();
     }
     ImGui::Unindent(18.0f);
     ImGui::EndDisabled();
 
     SettingsUi::Subsection("估算与提醒", "控制传感器融合模型和插电辅助供电提醒");
-    changed |= ImGui::Checkbox("允许估算整机功耗", &allowEstimatedSystemPower_);
-    changed |= ImGui::Checkbox("启用电池偷电提醒", &batteryAssistAlertEnabled_);
+    changed |= SettingsUi::SegmentedBool("整机功耗模式", &allowEstimatedSystemPower_, "仅实测", "允许估算");
+    changed |= SettingsUi::CheckboxRow("启用电池偷电提醒", &batteryAssistAlertEnabled_);
     ImGui::BeginDisabled(!batteryAssistAlertEnabled_);
-    SettingsUi::Muted("提醒阈值");
-    ImGui::SetNextItemWidth(-1.0f);
-    changed |= ImGui::SliderInt("##battery_assist_threshold", &batteryAssistThresholdW_, 1, 30, "%d W");
-    SettingsUi::Muted("持续时间");
-    ImGui::SetNextItemWidth(-1.0f);
-    changed |= ImGui::SliderInt("##battery_assist_duration", &batteryAssistSeconds_, 1, 60, "%d 秒");
+        changed |= SettingsUi::SliderIntRow("提醒阈值", "##battery_assist_threshold", &batteryAssistThresholdW_, 1, 30, "%d W");
+        changed |= SettingsUi::SliderIntRow("持续时间", "##battery_assist_duration", &batteryAssistSeconds_, 1, 60, "%d 秒");
     ImGui::EndDisabled();
 
     SettingsUi::Subsection("实时状态", "当前数据不受悬浮窗显示开关影响");
@@ -1352,7 +1467,7 @@ bool LaptopPowerFeature::DrawSettings(FeatureContext& context)
                      (context.acOnline ? "已接入电源" : "电池供电"));
     }
     if (ImGui::BeginTable("##power_live_values", 2,
-                          ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("项目", ImGuiTableColumnFlags_WidthStretch, 0.62f);
         ImGui::TableSetupColumn("当前值", ImGuiTableColumnFlags_WidthStretch, 0.38f);
         auto row = [](const char* label, const char* value) {
@@ -1410,7 +1525,7 @@ bool LaptopPowerFeature::DrawSettings(FeatureContext& context)
     SettingsUi::Subsection("实测对比记录",
                            "录制电力检测仪画面时，同步保存软件功耗时间轴");
     if (!comparisonRecording_) {
-        if (ImGui::Button("开始实时记录", ImVec2(-1.0f, 0.0f)))
+        if (SettingsUi::PrimaryButton("开始实时记录", ImVec2(-1.0f, 0.0f)))
             StartComparisonRecording();
     } else {
         const unsigned long long elapsed =
@@ -1427,26 +1542,26 @@ bool LaptopPowerFeature::DrawSettings(FeatureContext& context)
                                context.estimatedSystemPowerW);
         }
         ImGui::Text("记录编号：%s", comparisonSessionId_);
-        if (ImGui::Button("停止并保存记录", ImVec2(-1.0f, 0.0f)))
+        if (SettingsUi::PrimaryButton("停止并保存记录", ImVec2(-1.0f, 0.0f)))
             StopComparisonRecording();
     }
     if (comparisonFilePathUtf8_[0])
         ImGui::TextWrapped("CSV：%s", comparisonFilePathUtf8_);
     if (!comparisonDirectoryW_.empty() &&
-        ImGui::Button("打开记录目录", ImVec2(-1.0f, 0.0f))) {
+        SettingsUi::OutlineButton("打开记录目录", ImVec2(-1.0f, 0.0f))) {
         ShellExecuteW(nullptr, L"open", comparisonDirectoryW_.c_str(),
                       nullptr, nullptr, SW_SHOWNORMAL);
     }
     if (comparisonError_[0])
         ImGui::TextColored(ImVec4(1.0f, .42f, .32f, 1.0f),
                            "%s", comparisonError_);
-    SettingsUi::MutedWrapped(
+    SettingsUi::HelpItem("功耗对比记录说明",
         "建议手机开拍后先同时拍到设置页的记录编号和电力表，再只拍电力表；"
         "结束时停止记录。发送视频和对应 CSV 即可按 250ms 时间轴对齐。");
 
     SettingsUi::Subsection("传感器工具");
-    SettingsUi::Muted("AIDA64 需在“外部应用程序”中开启共享内存并重启 AIDA64。");
-    if (ImGui::Button("重新扫描功耗传感器", ImVec2(-1.0f, 0.0f)) &&
+    SettingsUi::HelpItem("AIDA64 连接说明", "AIDA64 需在“外部应用程序”中开启共享内存并重启 AIDA64。");
+    if (SettingsUi::OutlineButton("重新扫描功耗传感器", ImVec2(-1.0f, 0.0f)) &&
         context.rescanPowerSensors) {
         context.rescanPowerSensors();
     }

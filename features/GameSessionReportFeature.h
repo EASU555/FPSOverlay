@@ -60,6 +60,11 @@ public:
     bool HasCompletedSession() const;
     bool NeedsSensorPolling() const;
 
+#if defined(FPSOVERLAY_UI_QA)
+    void PrepareUiPreview();
+    [[nodiscard]] static bool RunHeadlessSelfTests();
+#endif
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

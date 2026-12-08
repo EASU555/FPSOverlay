@@ -1,0 +1,4 @@
+# Preserve the bytes used by tools/verify-dependencies.ps1 on Windows and in Git archives.
+/libs/imgui/** eol=lf
+/libs/lhwm/lhwm-cpp-wrapper.h text eol=lf
+/libs/presentmon/LICENSE.txt text eol=lf

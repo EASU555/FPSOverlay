@@ -3,6 +3,12 @@
 #include <cstddef>
 #include <windows.h>
 
+enum class FeatureFrameProviderSource : unsigned char {
+    Unknown = 0,
+    LegacyEtw = 1,
+    PresentMon = 2,
+};
+
 struct FeatureContext {
     float fps = 0.0f;
     float frametimeMs = 0.0f;
@@ -19,6 +25,15 @@ struct FeatureContext {
     unsigned long long frameTimeHistogramTotalSamples = 0;
     unsigned int frameTimeHistogramSource = 0;
     DWORD frameTimeHistogramProcessId = 0;
+    int frameDataSourceMode = 0;
+    FeatureFrameProviderSource frameProviderSource =
+        FeatureFrameProviderSource::LegacyEtw;
+    bool frameProviderFallbackActive = false;
+    bool presentMonHealthy = false;
+    char frameProviderName[64] = "Legacy ETW";
+    char frameProviderDetail[192] = "";
+    char frameAlgorithmVersion[64] = "legacy-etw-v1-golden";
+    char presentMonVersion[32] = "";
 
     float cpuUsage = 0.0f;
     float cpuTempC = 0.0f;

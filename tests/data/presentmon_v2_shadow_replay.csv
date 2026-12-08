@@ -1,0 +1,7 @@
+Application,ProcessID,SwapChainAddress,PresentRuntime,SyncInterval,PresentFlags,AllowsTearing,PresentMode,FrameType,CPUStartQPCTime,MsCPUBusy,MsCPUWait,MsGPUBusy,MsGPUWait,DisplayLatency,DisplayedTime,MsBetweenPresents,MsInPresentAPI,MsBetweenAppStart
+game.exe,42,0x1000,DXGI,0,0,1,Hardware: Independent Flip,Application,1000.0000,4.0000,12.6667,6.0000,2.0000,20.0000,16.6667,16.6667,0.2000,16.6667
+game.exe,42,0x2000,DXGI,0,0,1,Composed: Flip,Repeated,1016.6667,5.0000,11.6667,6.0000,2.0000,21.0000,16.6667,16.6667,0.2000,16.6667
+game.exe,42,0x1000,DXGI,0,0,1,Hardware: Independent Flip,Application,1016.6667,4.0000,12.6667,6.0000,2.0000,20.0000,NA,16.6667,0.2000,16.6667
+game.exe,42,0x1000,DXGI,0,0,1,Hardware: Independent Flip,Application,1008.0000,4.0000,4.0000,6.0000,2.0000,20.0000,8.0000,8.0000,0.2000,8.0000
+game.exe,42,0x2000,DXGI,0,0,1,Hardware Composed: Independent Flip,Intel XeSS-FG,1033.3334,5.0000,11.6667,6.0000,2.0000,21.0000,8.3333,16.6667,0.2000,16.6667
+game.exe,42,0x1000,DXGI,0,0,1,Hardware: Independent Flip,Application,1016.6667,4.0000,12.6667,6.0000,2.0000,20.0000,16.6667,16.6667,0.2000,16.6667

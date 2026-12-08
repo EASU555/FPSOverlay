@@ -96,11 +96,16 @@ $RECYCLE.BIN/
 
 # Log files
 *.log
+*.jsonl
+TelemetryDiagnostics/
 
 # Include lhwm DLLs (override *.dll ignore)
 !libs/lhwm/*.dll
 
 !libs/lhwm/*.exe
+
+# Pinned official PresentMon shadow collector (verified by dependency lock).
+!libs/presentmon/PresentMon-2.4.1-x64.exe
 
 # Local environment, credentials, and account data
 .env

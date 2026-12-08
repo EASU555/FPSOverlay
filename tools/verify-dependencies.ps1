@@ -1,0 +1,46 @@
+$ErrorActionPreference = 'Stop'
+
+$expected = [ordered]@{
+    'libs/imgui/imconfig.h' = '0B880A6CA2FC2B5FD3487ADB5F92AED8B147BDCC052FB926589EF45392963EED'
+    'libs/imgui/imgui.cpp' = '7D77F88CE384BA05134ACE6CE024AAE9598B3BB547F3D134A019BAB1098788A1'
+    'libs/imgui/imgui.h' = '3AFE47233372B7D6E02633CF6A42506BFA6C7FC9E2DB054577A669B62AF072E1'
+    'libs/imgui/imgui_draw.cpp' = '187263391C9C7FF4EDE7C906A4D2C15F330692298DBD699ED6880BCD545CC93C'
+    'libs/imgui/imgui_internal.h' = 'A91E4A1F2489E8A14160A61665994D78F908A12A44EA980CEB0BD2B2DD1C953C'
+    'libs/imgui/imgui_tables.cpp' = '502F9BEB872A39EE5C14AEB84F5E9998C19F3F067BD160D53B6E4A33581BBCFC'
+    'libs/imgui/imgui_widgets.cpp' = '1B95214F2171AEEE621528B01A6EF358C1975B1CC991083560AD13F95540EDE0'
+    'libs/imgui/imstb_rectpack.h' = '2EFA3D5F7D003C19743B15155DAD9F46D9F9FC783A18893D703B431D3C990972'
+    'libs/imgui/imstb_textedit.h' = 'A985F5FA0ED97353D493B497961E9EEF52082EDCD045CF6954B69990EC9D0741'
+    'libs/imgui/imstb_truetype.h' = '88F0A25E27F5EEFD6EC50C42FC5FE3026AA8170603EFA08AA18D622DB8660923'
+    'libs/imgui/backends/imgui_impl_dx11.cpp' = 'BB38A89C20DE197DFA8A892C7FC00C2B9AAB24B8FD438CBA2B557F49EA5FF509'
+    'libs/imgui/backends/imgui_impl_dx11.h' = '663B3A6A6C6CBA415819DD615048F51B03591F9EF4C472E28E3C7FD7F7610F0C'
+    'libs/imgui/backends/imgui_impl_win32.cpp' = 'F81C667180B06516DA8060ED7A7CC63D632DFD5A8C0120D8337C606C7C13EC7B'
+    'libs/imgui/backends/imgui_impl_win32.h' = '2736595B8DE1E56871661D5D9B96DEEC567D35521746FBE2ADE8F0543ACDFD2B'
+    'libs/imgui/LICENSE.txt' = '173506A2D6F7FB67990D257FB2507F188690ECA39060C39469AE7BEF43AAE2A3'
+    'libs/lhwm/LibreHardwareMonitorLib.dll' = '6EBC194316536BA61AF5BE24508AD9FCBB2ECC685E716C12E787C79530F66BF0'
+    'libs/lhwm/lhwm-wrapper.dll' = 'B54C24AFF0188B774ACF41C82312A6749557836B10D99F9A4FB4CD9B332516CC'
+    'libs/lhwm/lhwm-cpp-wrapper.h' = 'B07C56D8B1091744CE499C5A4A01F2B9D59108B7659C512DCC118BD1D2ABB3BC'
+    'libs/lhwm/lhwm-cpp-wrapper.lib' = 'D1F8F93883084D58010D38BB282AC3627474233567F86756E705350FCECE3230'
+    'libs/lhwm/mscoree.lib' = 'F129F3A2357551025FCEFB3A8B5705B529B01B09A7C290A5C6316B553A053CE1'
+    'libs/lhwm/PawnIO_setup.exe' = '1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032'
+    'libs/presentmon/PresentMon-2.4.1-x64.exe' = 'D74183E7AE630F72CD3690BE0373ECBFDC6CBB86578148AAB8FA2A7166068F34'
+    'libs/presentmon/LICENSE.txt' = '4C949341B1893C8C6AD82F7FB4EEDF622CD1FD9C22A9AF8F19B2DAC19D1947B6'
+}
+
+$failed = $false
+foreach ($entry in $expected.GetEnumerator()) {
+    if (-not (Test-Path -LiteralPath $entry.Key -PathType Leaf)) {
+        Write-Error "Missing vendored dependency: $($entry.Key)" -ErrorAction Continue
+        $failed = $true
+        continue
+    }
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $entry.Key).Hash
+    if ($actual -ne $entry.Value) {
+        Write-Error "Dependency hash mismatch: $($entry.Key); expected $($entry.Value), actual $actual" -ErrorAction Continue
+        $failed = $true
+    }
+}
+
+if ($failed) {
+    exit 1
+}
+Write-Host "Verified $($expected.Count) vendored dependency files."

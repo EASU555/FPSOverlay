@@ -752,9 +752,9 @@ void ResolutionScalingFeature::DrawOverlay(const FeatureContext& context)
     ImGui::Spacing();
     ImGui::Separator();
     const ImVec4 color = snapshot.state == DetectionState::Active
-        ? ImVec4(.42f, .90f, .72f, 1.0f)
-        : (snapshot.scalerRunning ? ImVec4(.48f, .78f, 1.0f, 1.0f)
-                                  : ImVec4(.55f, .55f, .60f, 1.0f));
+        ? SettingsUi::Success()
+        : (snapshot.scalerRunning ? SettingsUi::Accent()
+                                  : SettingsUi::MutedColor());
     ImGui::TextColored(color, "超分  %s", value);
 }
 
@@ -780,15 +780,15 @@ bool ResolutionScalingFeature::DrawSettings(FeatureContext&)
 {
     bool changed = false;
     bool featureEnabled = enabled_;
-    if (ImGui::Checkbox("启用超分分辨率检测", &featureEnabled)) {
+    if (SettingsUi::CheckboxRow("启用超分分辨率检测", &featureEnabled)) {
         setEnabled(featureEnabled);
         changed = true;
     }
 
     ImGui::BeginDisabled(!enabled_);
-    changed |= ImGui::Checkbox("在 Overlay 显示分辨率对比", &showOverlay_);
+    changed |= SettingsUi::CheckboxRow("在 Overlay 显示分辨率对比", &showOverlay_);
     bool obsCaptureFallback = obsCaptureFallback_;
-    if (ImGui::Checkbox("无游戏目标时读取 OBS 视频采集输入",
+    if (SettingsUi::CheckboxRow("无游戏目标时读取 OBS 视频采集输入",
                         &obsCaptureFallback)) {
         SetObsCaptureFallback(obsCaptureFallback);
         changed = true;
@@ -796,6 +796,7 @@ bool ResolutionScalingFeature::DrawSettings(FeatureContext&)
     ImGui::EndDisabled();
 
     const ResolutionSnapshot& snapshot = impl_->CurrentSnapshot();
+    SettingsUi::Subsection("分辨率对比");
     SettingsUi::Status("检测状态", snapshot.status,
                        snapshot.state == DetectionState::Active);
     if (snapshot.sourceWidth > 0 && snapshot.sourceHeight > 0) {
@@ -818,14 +819,14 @@ bool ResolutionScalingFeature::DrawSettings(FeatureContext&)
         SettingsUi::Muted("横向倍率：%.2f×  纵向倍率：%.2f×",
                           snapshot.scaleX, snapshot.scaleY);
 
-    SettingsUi::MutedWrapped(
+    SettingsUi::HelpItem("检测来源",
         "检测方式：优先读取真实游戏窗口；没有游戏目标且 OBS 正在运行时，"
         "读取 OBS 日志中最近仍存在的 DirectShow 视频采集设备分辨率。"
         "Lossless Scaling 只负责超分输出，不会被当作输入应用。");
-    SettingsUi::MutedWrapped(
+    SettingsUi::HelpItem("输出分辨率说明",
         "显示输出是 Lossless Scaling 全屏窗口所在显示器的表面分辨率，"
         "因此在同一显示器上保持不变是正常现象。OBS 画布和推流输出分辨率不会被当作采集输入。");
-    SettingsUi::MutedWrapped(
+    SettingsUi::HelpItem("精度限制",
         "限制：这是无注入的窗口级估算，无法读取 Lossless Scaling 内部纹理，"
         "也无法准确读取游戏内部 DLSS、FSR、XeSS 的渲染分辨率。"
         "OBS 同时存在多个视频采集设备时使用最近更新且未移除的一项。");

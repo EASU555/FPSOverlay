@@ -66,6 +66,9 @@ public:
                                    size_t capacity) const;
     bool DrawSettings(FeatureContext& context);
     bool DrawGameSessionReportPage(FeatureContext& context);
+#if defined(FPSOVERLAY_UI_QA)
+    void PrepareUiPreview();
+#endif
     bool ConsumeGameSessionReportOpenRequest();
     bool HasCompletedGameSession() const;
     bool GameSessionReportNeedsSensorPolling() const;

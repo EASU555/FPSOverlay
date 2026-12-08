@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -125,6 +126,16 @@ struct SessionData {
     size_t totalSampleCount = 0;
     size_t retainedSampleStride = 1;
     unsigned int fpsStatisticsVersion = 0;
+    std::string requestedFrameProvider = "Legacy ETW（默认）";
+    std::string frameProvider = "Legacy ETW";
+    std::string frameAlgorithmVersion = "legacy-etw-v1-golden";
+    std::string legacyFrameAlgorithmVersion = "legacy-etw-v1-golden";
+    std::string presentMonFrameAlgorithmVersion = "presentmon-console-v1";
+    std::string presentMonVersion = "N/A";
+    std::string frameProviderDetail;
+    size_t legacyFpsSampleCount = 0;
+    size_t presentMonFpsSampleCount = 0;
+    bool frameProviderFallbackOccurred = false;
     size_t validPowerSampleCount = 0;
     bool statisticsAuthoritative = false;
     bool hasAnyValidSample = false;
@@ -165,8 +176,18 @@ struct SessionData {
         std::make_shared<CsvSaveStatus>();
 };
 
+const char* RequestedFrameProviderName(int mode) noexcept
+{
+    switch (mode) {
+    case 1: return "PresentMon 实验模式";
+    case 2: return "双源影子对照";
+    default: return "Legacy ETW（默认）";
+    }
+}
+
 struct CsvJob {
     std::shared_ptr<const SessionData> session;
+    std::filesystem::path path;
 };
 
 struct HistoryEntry {
@@ -178,6 +199,80 @@ struct HistoryEntry {
     std::string startTime;
     std::string duration;
     std::string averageFps;
+    uint64_t startOrder = 0;
+    double durationSeconds = 0.0;
+    double averageFpsValue = 0.0;
+    bool durationValid = false;
+    bool fpsValid = false;
+};
+
+enum class HistorySortColumn { StartTime = 1, Duration = 2, Fps = 3 };
+enum class HistoryView { Automatic, CurrentSession, File };
+using HistoryEntries = std::vector<HistoryEntry>;
+
+bool HistoryEntryLess(const HistoryEntry& left, const HistoryEntry& right,
+                      HistorySortColumn column, bool descending)
+{
+    const auto compare = [descending](auto a, bool aValid, auto b, bool bValid) {
+        if (aValid != bValid)
+            return aValid ? -1 : 1; // Missing data stays last in either direction.
+        if (!aValid || a == b)
+            return 0;
+        return (descending ? a > b : a < b) ? -1 : 1;
+    };
+    int order = 0;
+    switch (column) {
+    case HistorySortColumn::Duration:
+        order = compare(left.durationSeconds, left.durationValid,
+                        right.durationSeconds, right.durationValid);
+        break;
+    case HistorySortColumn::Fps:
+        order = compare(left.averageFpsValue, left.fpsValid,
+                        right.averageFpsValue, right.fpsValid);
+        break;
+    default:
+        order = compare(left.startOrder, left.startOrder != 0,
+                        right.startOrder, right.startOrder != 0);
+        break;
+    }
+    if (order != 0)
+        return order < 0;
+    if (left.startOrder != right.startOrder)
+        return left.startOrder > right.startOrder;
+    return left.path.native() < right.path.native();
+}
+
+struct HistoryViewCache {
+    std::shared_ptr<const HistoryEntries> source;
+    std::string search;
+    HistorySortColumn column = HistorySortColumn::StartTime;
+    bool descending = true;
+    std::vector<const HistoryEntry*> entries;
+
+    bool Update(const std::shared_ptr<const HistoryEntries>& next,
+                const char* query, HistorySortColumn sortColumn, bool sortDescending)
+    {
+        if (source == next && search == query && column == sortColumn &&
+            descending == sortDescending)
+            return false;
+        source = next;
+        search = query;
+        column = sortColumn;
+        descending = sortDescending;
+        entries.clear();
+        if (source) {
+            entries.reserve(source->size());
+            for (const HistoryEntry& entry : *source) {
+                if (SettingsExperience::MatchesSearch(search,
+                        {entry.gameName, entry.processName, entry.startTime}))
+                    entries.push_back(&entry);
+            }
+        }
+        std::sort(entries.begin(), entries.end(), [this](const auto* a, const auto* b) {
+            return HistoryEntryLess(*a, *b, column, descending);
+        });
+        return true;
+    }
 };
 
 struct WindowTitleSearch {
@@ -190,8 +285,8 @@ CsvSaveSnapshot GetCsvSaveSnapshot(const SessionData& session)
     CsvSaveSnapshot snapshot;
     if (!session.csvSaveStatus)
         return snapshot;
-    snapshot.state = session.csvSaveStatus->state.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lock(session.csvSaveStatus->mutex);
+    snapshot.state = session.csvSaveStatus->state.load(std::memory_order_acquire);
     snapshot.path = session.csvSaveStatus->path;
     snapshot.error = session.csvSaveStatus->error;
     return snapshot;
@@ -203,12 +298,16 @@ void SetCsvSaveStatus(const SessionData& session, CsvSaveState state,
 {
     if (!session.csvSaveStatus)
         return;
-    {
-        std::lock_guard<std::mutex> lock(session.csvSaveStatus->mutex);
-        session.csvSaveStatus->path = path;
-        session.csvSaveStatus->error = error;
-    }
+    std::lock_guard<std::mutex> lock(session.csvSaveStatus->mutex);
+    session.csvSaveStatus->path = path;
+    session.csvSaveStatus->error = error;
     session.csvSaveStatus->state.store(state, std::memory_order_release);
+}
+
+bool CanSaveCsvManually(const SessionData& session, CsvSaveState state)
+{
+    return !session.samples.empty() &&
+           (state == CsvSaveState::Disabled || state == CsvSaveState::Failed);
 }
 
 bool IsFinite(float value)
@@ -892,8 +991,8 @@ bool RunStatisticsSelfTest()
         !ValidTemperature(101.0f)) {
         return false;
     }
-    SessionData session;
-    session.samples.reserve(200);
+    auto session = std::make_unique<SessionData>();
+    session->samples.reserve(200);
     for (int index = 1; index <= 200; ++index) {
         GameSessionSample sample;
         sample.elapsedSeconds = static_cast<double>(index);
@@ -908,48 +1007,76 @@ bool RunStatisticsSelfTest()
             sample.systemPowerValid = true;
             sample.systemPowerEstimated = index == 2;
         }
-        session.samples.push_back(sample);
+        session->samples.push_back(sample);
     }
-    CalculateSessionStatistics(session);
-    SessionData liveSession;
-    for (const GameSessionSample& sample : session.samples)
-        AccumulateLiveSample(liveSession, sample);
-    FinalizeLiveStatistics(liveSession);
-    SessionData frameTimeSession;
-    frameTimeSession.frameTimeHistogramCounts[40] = 990;
-    frameTimeSession.frameTimeHistogramSumsMs[40] = 19800.0;
-    frameTimeSession.frameTimeHistogramCounts[200] = 10;
-    frameTimeSession.frameTimeHistogramSumsMs[200] = 1000.0;
-    FinalizeLiveStatistics(frameTimeSession);
+    CalculateSessionStatistics(*session);
+    auto liveSession = std::make_unique<SessionData>();
+    for (const GameSessionSample& sample : session->samples)
+        AccumulateLiveSample(*liveSession, sample);
+    FinalizeLiveStatistics(*liveSession);
+    auto frameTimeSession = std::make_unique<SessionData>();
+    frameTimeSession->frameTimeHistogramCounts[40] = 990;
+    frameTimeSession->frameTimeHistogramSumsMs[40] = 19800.0;
+    frameTimeSession->frameTimeHistogramCounts[200] = 10;
+    frameTimeSession->frameTimeHistogramSumsMs[200] = 1000.0;
+    FinalizeLiveStatistics(*frameTimeSession);
+
+    auto mergedSession = std::make_unique<SessionData>();
+    mergedSession->processId = 42;
+    std::vector<unsigned int> sourceCounts(kFrameTimeHistogramBins, 0);
+    std::vector<double> sourceSums(kFrameTimeHistogramBins, 0.0);
+    FeatureContext histogramContext;
+    histogramContext.frameTimeHistogramCounts = sourceCounts.data();
+    histogramContext.frameTimeHistogramSumsMs = sourceSums.data();
+    histogramContext.frameTimeHistogramBinCount = sourceCounts.size();
+    histogramContext.frameTimeHistogramBinWidthMs = 0.5;
+    histogramContext.frameTimeHistogramProcessId = mergedSession->processId;
+    histogramContext.frameTimeHistogramSource = 1;
+    histogramContext.frameTimeHistogramSegment = 1;
+    histogramContext.frameTimeHistogramSequence = 1;
+    histogramContext.frameTimeHistogramTotalSamples = 10;
+    sourceCounts[40] = 10;
+    sourceSums[40] = 200.0;
+    MergeFrameTimeHistogram(*mergedSession, histogramContext, 31.0);
+    sourceCounts[40] = 15;
+    sourceSums[40] = 300.0;
+    histogramContext.frameTimeHistogramSequence = 2;
+    histogramContext.frameTimeHistogramTotalSamples = 15;
+    MergeFrameTimeHistogram(*mergedSession, histogramContext, 32.0);
+    const bool histogramMergePassed =
+        mergedSession->frameTimeHistogramCounts[40] == 5 &&
+        std::fabs(mergedSession->frameTimeHistogramSumsMs[40] - 100.0) <
+            0.0001;
 
     const MetricStatistics& fps =
-        session.statistics[static_cast<size_t>(MetricId::Fps)];
+        session->statistics[static_cast<size_t>(MetricId::Fps)];
     const MetricStatistics& temperature =
-        session.statistics[static_cast<size_t>(MetricId::CpuTemperature)];
+        session->statistics[static_cast<size_t>(MetricId::CpuTemperature)];
     const double expectedEnergyWh = 150.0 / 3600.0;
     return fps.validSamples == 200 && std::fabs(fps.average - 100.5) < 0.0001 &&
            std::fabs(fps.minimum - 1.0) < 0.0001 &&
            std::fabs(fps.maximum - 200.0) < 0.0001 &&
-           session.hasOnePercentLowFps &&
-           std::fabs(session.onePercentLowFps - 1.5) < 0.0001 &&
+           session->hasOnePercentLowFps &&
+           std::fabs(session->onePercentLowFps - 1.5) < 0.0001 &&
            temperature.validSamples == 2 &&
            std::fabs(temperature.average - 60.0) < 0.0001 &&
            std::fabs(temperature.minimum - 50.0) < 0.0001 &&
            std::fabs(temperature.maximum - 70.0) < 0.0001 &&
-           std::fabs(session.energyWh - expectedEnergyWh) < 0.000001 &&
-           session.energyIncludesEstimate &&
-           liveSession.totalSampleCount == session.samples.size() &&
-           liveSession.statistics[static_cast<size_t>(MetricId::Fps)].validSamples ==
+           std::fabs(session->energyWh - expectedEnergyWh) < 0.000001 &&
+           session->energyIncludesEstimate &&
+           liveSession->totalSampleCount == session->samples.size() &&
+           liveSession->statistics[static_cast<size_t>(MetricId::Fps)].validSamples ==
                fps.validSamples &&
-           std::fabs(liveSession.statistics[static_cast<size_t>(MetricId::Fps)].average -
-                     fps.average) < 0.0001 &&
-           std::fabs(liveSession.energyWh - session.energyWh) < 0.000001 &&
-           std::fabs(liveSession.onePercentLowFps - session.onePercentLowFps) < 0.0001 &&
-           frameTimeSession.hasOnePercentLowFps &&
-           frameTimeSession.onePercentLowFromFrameTimes &&
-           frameTimeSession.onePercentLowFullSession &&
-           frameTimeSession.onePercentLowFrameSamples == 1000 &&
-           std::fabs(frameTimeSession.onePercentLowFps - 10.0) < 0.0001;
+           std::fabs(liveSession->statistics[static_cast<size_t>(MetricId::Fps)].average -
+                      fps.average) < 0.0001 &&
+           std::fabs(liveSession->energyWh - session->energyWh) < 0.000001 &&
+           std::fabs(liveSession->onePercentLowFps - session->onePercentLowFps) < 0.0001 &&
+           frameTimeSession->hasOnePercentLowFps &&
+           frameTimeSession->onePercentLowFromFrameTimes &&
+           frameTimeSession->onePercentLowFullSession &&
+           frameTimeSession->onePercentLowFrameSamples == 1000 &&
+           std::fabs(frameTimeSession->onePercentLowFps - 10.0) < 0.0001 &&
+           histogramMergePassed;
 }
 #endif
 
@@ -1054,6 +1181,24 @@ std::string BuildCsv(const SessionData& session)
     output << "总采样次数," << session.totalSampleCount << "\r\n";
     output << "曲线保留步长," << session.retainedSampleStride << "\r\n";
     output << "FPS统计规则版本," << session.fpsStatisticsVersion << "\r\n";
+    output << "请求帧数据源," << CsvExternalText(session.requestedFrameProvider)
+           << "\r\n";
+    output << "实际帧数据源," << CsvExternalText(session.frameProvider)
+           << "\r\n";
+    output << "帧算法版本," << CsvExternalText(session.frameAlgorithmVersion)
+           << "\r\n";
+    output << "PresentMon版本," << CsvExternalText(session.presentMonVersion)
+           << "\r\n";
+    output << "Legacy FPS样本数," << session.legacyFpsSampleCount << "\r\n";
+    output << "PresentMon FPS样本数," << session.presentMonFpsSampleCount
+           << "\r\n";
+    output << "Provider自动回退,"
+           << (session.frameProviderFallbackOccurred ? "是" : "否")
+           << "\r\n";
+    output << "Provider状态说明,"
+           << CsvExternalText(session.frameProviderDetail.empty()
+                                  ? "正常" : session.frameProviderDetail)
+           << "\r\n";
     output << (session.energyIncludesEstimate ? "估算用电量(度)," : "实际用电量(度),")
            << std::fixed << std::setprecision(6) << session.energyWh / 1000.0 << "\r\n";
     output << "样本上限保护," << (session.sampleLimitReached ? "已触发" : "未触发") << "\r\n\r\n";
@@ -1130,14 +1275,16 @@ std::wstring SanitizeFilename(const std::string& processName)
     return value;
 }
 
-std::filesystem::path BuildCsvPath(const SessionData& session)
+std::filesystem::path BuildCsvPath(
+    const SessionData& session,
+    const std::filesystem::path& directory = ReportDirectory())
 {
     wchar_t timestamp[32] = {};
     swprintf_s(timestamp, L"%04u%02u%02u-%02u%02u%02u",
                session.startLocal.wYear, session.startLocal.wMonth,
                session.startLocal.wDay, session.startLocal.wHour,
                session.startLocal.wMinute, session.startLocal.wSecond);
-    const std::filesystem::path basePath = ReportDirectory() /
+    const std::filesystem::path basePath = directory /
         (std::wstring(timestamp) + L"_" + SanitizeFilename(session.processName) + L".csv");
     static std::mutex reservationMutex;
     static std::deque<std::pair<std::filesystem::path, ULONGLONG>> reservations;
@@ -1167,16 +1314,17 @@ std::filesystem::path BuildCsvPath(const SessionData& session)
     return fallback;
 }
 
-bool WriteCsvSafely(const SessionData& session, std::string& error)
+bool WriteCsvSafely(const SessionData& session, const std::filesystem::path& path,
+                    std::string& error)
 {
     std::error_code fileError;
-    std::filesystem::create_directories(session.csvPath.parent_path(), fileError);
+    std::filesystem::create_directories(path.parent_path(), fileError);
     if (fileError) {
         error = "无法创建报告目录：" + fileError.message();
         return false;
     }
 
-    std::filesystem::path temporary = session.csvPath;
+    std::filesystem::path temporary = path;
     temporary += L".tmp";
     {
         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
@@ -1197,7 +1345,7 @@ bool WriteCsvSafely(const SessionData& session, std::string& error)
         }
     }
 
-    if (!MoveFileExW(temporary.c_str(), session.csvPath.c_str(), MOVEFILE_WRITE_THROUGH)) {
+    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
         const DWORD code = GetLastError();
         error = "提交报告文件失败，Windows 错误码 " + std::to_string(code);
         std::filesystem::remove(temporary, fileError);
@@ -1352,6 +1500,7 @@ bool ReadHistoryEntry(const std::filesystem::path& path,
         return false;
     }
 
+    entry = {};
     entry.path = path;
     entry.gameName = WideToUtf8(path.stem().wstring());
     entry.processName = "N/A";
@@ -1384,18 +1533,34 @@ bool ReadHistoryEntry(const std::filesystem::path& path,
             entry.gameName = DecodeCsvExternalText(fields[1]);
         else if (fields[0] == "游戏进程")
             entry.processName = DecodeCsvExternalText(fields[1]);
-        else if (fields[0] == "开始时间")
+        else if (fields[0] == "开始时间") {
             entry.startTime = fields[1];
-        else if (fields[0] == "游戏时长")
+            SYSTEMTIME local = {};
+            FILETIME order = {};
+            if (ParseLocalTimeText(fields[1], local) &&
+                SystemTimeToFileTime(&local, &order)) {
+                entry.startOrder = (static_cast<uint64_t>(order.dwHighDateTime) << 32) |
+                                   order.dwLowDateTime;
+            }
+        } else if (fields[0] == "游戏时长")
             entry.duration = fields[1];
-        else if (inStatistics && fields[0] == "FPS")
-            entry.averageFps = fields[1];
+        else if (fields[0] == "游戏时长(秒)") {
+            entry.durationValid = ParseNumber(fields[1], entry.durationSeconds) &&
+                                  entry.durationSeconds >= 0.0;
+        } else if (inStatistics && fields[0] == "FPS") {
+            unsigned long count = 0;
+            entry.fpsValid = fields.size() >= 5 &&
+                ParseUnsignedNumber(fields[4], count) && count > 0 &&
+                ParseNumber(fields[1], entry.averageFpsValue) && entry.averageFpsValue > 0.0;
+            entry.averageFps = entry.fpsValid ? fields[1] : "N/A";
+        }
     }
     entry.gameName = NormalizeGameDisplayName(entry.gameName, entry.processName);
     return true;
 }
 
-std::vector<HistoryEntry> ScanHistoryEntries(std::string& error)
+std::vector<HistoryEntry> ScanHistoryEntries(
+    std::string& error, const std::filesystem::path& directory = ReportDirectory())
 {
     struct Candidate {
         std::filesystem::path path;
@@ -1406,13 +1571,13 @@ std::vector<HistoryEntry> ScanHistoryEntries(std::string& error)
     std::vector<Candidate> candidates;
     candidates.reserve(kMaxHistoryEntries);
     std::error_code fileError;
-    const std::filesystem::path directory = ReportDirectory();
-    if (!std::filesystem::exists(directory, fileError))
-        return {};
+    const bool exists = std::filesystem::exists(directory, fileError);
     if (fileError) {
         error = "无法访问历史报告目录：" + fileError.message();
         return {};
     }
+    if (!exists)
+        return {};
 
     size_t inspectedFiles = 0;
     for (std::filesystem::directory_iterator iterator(directory, fileError), end;
@@ -1476,8 +1641,14 @@ std::vector<HistoryEntry> ScanHistoryEntries(std::string& error)
         entry.sizeBytes = candidate.sizeBytes;
         entries.push_back(std::move(entry));
     }
-    if (entries.empty() && invalidFiles > 0)
-        error = "历史报告文件无法读取";
+    if (invalidFiles > 0) {
+        if (!error.empty())
+            error += "；";
+        error += "已跳过 " + std::to_string(invalidFiles) + " 份无法读取的报告";
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        return HistoryEntryLess(a, b, HistorySortColumn::StartTime, true);
+    });
     return entries;
 }
 
@@ -1557,6 +1728,29 @@ std::shared_ptr<SessionData> LoadSessionCsv(const std::filesystem::path& path,
                 if (ParseUnsignedNumber(fields[1], version))
                     session->fpsStatisticsVersion =
                         static_cast<unsigned int>(version);
+            } else if (fields[0] == "请求帧数据源") {
+                session->requestedFrameProvider =
+                    DecodeCsvExternalText(fields[1]);
+            } else if (fields[0] == "实际帧数据源") {
+                session->frameProvider = DecodeCsvExternalText(fields[1]);
+            } else if (fields[0] == "帧算法版本") {
+                session->frameAlgorithmVersion =
+                    DecodeCsvExternalText(fields[1]);
+            } else if (fields[0] == "PresentMon版本") {
+                session->presentMonVersion = DecodeCsvExternalText(fields[1]);
+            } else if (fields[0] == "Legacy FPS样本数") {
+                unsigned long count = 0;
+                if (ParseUnsignedNumber(fields[1], count))
+                    session->legacyFpsSampleCount = static_cast<size_t>(count);
+            } else if (fields[0] == "PresentMon FPS样本数") {
+                unsigned long count = 0;
+                if (ParseUnsignedNumber(fields[1], count))
+                    session->presentMonFpsSampleCount = static_cast<size_t>(count);
+            } else if (fields[0] == "Provider自动回退") {
+                session->frameProviderFallbackOccurred = fields[1] == "是";
+            } else if (fields[0] == "Provider状态说明") {
+                session->frameProviderDetail =
+                    DecodeCsvExternalText(fields[1]);
             } else if (fields[0].find("用电量") != std::string::npos) {
                 double energy = 0.0;
                 if (ParseNumber(fields[1], energy))
@@ -1732,70 +1926,6 @@ std::string FormatMetricAverage(const MetricStatistics& stats,
     return buffer;
 }
 
-void DrawSummaryTile(const char* id, const char* label, const std::string& value,
-                     const std::string& detail, const ImVec4& color,
-                     const MetricStatistics& primaryStats, const char* suffix,
-                     const MetricStatistics* secondaryStats = nullptr,
-                     const char* secondaryLabel = nullptr,
-                     const char* secondarySuffix = "")
-{
-    const float verticalPadding = 8.0f;
-    const int textLines = detail.empty() ? 2 : 3;
-    const float tileHeight = (std::max)(
-        78.0f,
-        verticalPadding * 2.0f +
-            ImGui::GetTextLineHeight() * static_cast<float>(textLines) +
-            ImGui::GetStyle().ItemSpacing.y * static_cast<float>(textLines - 1) + 4.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(11.0f, verticalPadding));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, SettingsUi::Surface2());
-    ImGui::PushStyleColor(ImGuiCol_Border, SettingsUi::Hairline());
-    ImGui::BeginChild(id, ImVec2(0.0f, tileHeight),
-                      ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    const ImVec2 tileStart = ImGui::GetWindowPos();
-    const ImVec2 tileSize = ImGui::GetWindowSize();
-    ImGui::GetWindowDrawList()->AddRectFilled(
-        tileStart, ImVec2(tileStart.x + 2.0f, tileStart.y + tileSize.y),
-        ImGui::ColorConvertFloat4ToU32(color), 1.0f);
-    ImGui::GetWindowDrawList()->AddRectFilled(
-        tileStart, ImVec2(tileStart.x + 28.0f, tileStart.y + 2.0f),
-        ImGui::ColorConvertFloat4ToU32(color), 1.0f);
-    SettingsUi::Muted("%s", label);
-    ImGui::TextColored(color, "%s", value.c_str());
-    if (!detail.empty())
-        SettingsUi::Muted("%s", detail.c_str());
-    ImGui::EndChild();
-    ImGui::PopStyleColor(2);
-    ImGui::PopStyleVar(2);
-
-    if (ImGui::IsItemHovered()) {
-        ImGui::BeginTooltip();
-        ImGui::TextUnformatted(label);
-        if (primaryStats.validSamples > 0) {
-            ImGui::Text("平均  %.1f%s", primaryStats.average, suffix);
-            ImGui::Text("最低  %.1f%s", primaryStats.minimum, suffix);
-            ImGui::Text("最高  %.1f%s", primaryStats.maximum, suffix);
-            ImGui::Text("有效样本  %zu", primaryStats.validSamples);
-        } else {
-            ImGui::TextUnformatted("N/A");
-        }
-        if (secondaryStats && secondaryLabel) {
-            ImGui::Separator();
-            ImGui::TextUnformatted(secondaryLabel);
-            if (secondaryStats->validSamples > 0) {
-                ImGui::Text("平均  %.1f%s", secondaryStats->average, secondarySuffix);
-                ImGui::Text("最低  %.1f%s", secondaryStats->minimum, secondarySuffix);
-                ImGui::Text("最高  %.1f%s", secondaryStats->maximum, secondarySuffix);
-                ImGui::Text("有效样本  %zu", secondaryStats->validSamples);
-            } else {
-                ImGui::TextUnformatted("N/A");
-            }
-        }
-        ImGui::EndTooltip();
-    }
-}
-
 void DrawDashedHorizontal(ImDrawList* drawList, float x1, float x2, float y,
                           ImU32 color, float dashLength = 6.0f,
                           float gapLength = 5.0f)
@@ -1820,8 +1950,8 @@ void DrawSessionPlot(const SessionData& session, MetricId metric)
     ImDrawList* drawList = ImGui::GetWindowDrawList();
     const ImVec2 boundsMin = origin;
     const ImVec2 boundsMax(origin.x + size.x, origin.y + size.y);
-    drawList->AddRectFilled(boundsMin, boundsMax, IM_COL32(16, 20, 27, 245), 6.0f);
-    drawList->AddRect(boundsMin, boundsMax, IM_COL32(48, 58, 73, 230), 6.0f);
+    drawList->AddRectFilled(boundsMin, boundsMax, ImGui::GetColorU32(SettingsUi::Surface0()), 6.0f);
+    drawList->AddRect(boundsMin, boundsMax, ImGui::GetColorU32(SettingsUi::Hairline()), 6.0f);
 
     constexpr float leftPadding = 48.0f;
     constexpr float rightPadding = 12.0f;
@@ -1887,8 +2017,8 @@ void DrawSessionPlot(const SessionData& session, MetricId metric)
             }
             const ImVec2 point(mapX(sample.elapsedSeconds), mapY(value));
             if (havePrevious && sample.elapsedSeconds - previousElapsed <= 3.0)
-                drawList->AddLine(previousPoint, point,
-                                  IM_COL32(104, 155, 255, 245), 2.0f);
+                SettingsUi::AreaSegment(drawList, previousPoint, point,
+                                        plotBottom, SettingsUi::Accent());
             previousPoint = point;
             previousElapsed = sample.elapsedSeconds;
             havePrevious = true;
@@ -1940,8 +2070,8 @@ void DrawSessionPlot(const SessionData& session, MetricId metric)
                               IM_COL32(104, 155, 255, 225), 1.5f);
             const ImVec2 midpoint(x, (minimumY + maximumY) * 0.5f);
             if (havePrevious && !haveInvalid)
-                drawList->AddLine(previousPoint, midpoint,
-                                  IM_COL32(104, 155, 255, 190), 1.0f);
+                SettingsUi::AreaSegment(drawList, previousPoint, midpoint,
+                                        plotBottom, SettingsUi::Accent());
             previousPoint = midpoint;
             havePrevious = !haveInvalid;
         }
@@ -2069,6 +2199,12 @@ public:
             DestroyWindow(hwnd_);
         hwnd_ = nullptr;
         session_.reset();
+        saveRequestedSession_.reset();
+    }
+
+    std::shared_ptr<const SessionData> ConsumeSaveRequest()
+    {
+        return std::exchange(saveRequestedSession_, {});
     }
 
 private:
@@ -2128,8 +2264,13 @@ private:
             CW_USEDEFAULT, CW_USEDEFAULT, Scale(1120, kDefaultDpi),
             Scale(800, kDefaultDpi), nullptr, nullptr,
             GetModuleHandleW(nullptr), this);
-        if (!hwnd_)
+        if (!hwnd_) {
+            wchar_t diagnostic[128] = {};
+            swprintf_s(diagnostic, L"Game session report window creation failed: err=%lu\n",
+                       static_cast<unsigned long>(GetLastError()));
+            OutputDebugStringW(diagnostic);
             return false;
+        }
 
         const BOOL darkMode = TRUE;
         constexpr DWORD kImmersiveDarkModeAttribute = 20;
@@ -2279,7 +2420,7 @@ private:
                                 const std::string& value, const std::string& detail,
                                 COLORREF accent, UINT dpi)
     {
-        DrawCard(dc, rect, RGB(24, 32, 45), RGB(52, 67, 88), dpi, 6);
+        DrawCard(dc, rect, RGB(24, 32, 45), RGB(46, 46, 54), dpi, 6);
         RECT accentRect = {rect.left, rect.top, rect.left + Scale(3, dpi), rect.bottom};
         FillColor(dc, accentRect, accent);
         RECT labelRect = {rect.left + Scale(13, dpi), rect.top + Scale(12, dpi),
@@ -2393,7 +2534,7 @@ private:
     {
         if (!session_)
             return;
-        DrawCard(dc, rect, RGB(20, 27, 39), RGB(52, 67, 88), dpi, 7);
+        DrawCard(dc, rect, RGB(20, 27, 39), RGB(46, 46, 54), dpi, 7);
         RECT title = {rect.left + Scale(16, dpi), rect.top + Scale(10, dpi),
                       rect.right - Scale(14, dpi), rect.top + Scale(34, dpi)};
         DrawTextUtf8(dc, "本局帧率趋势", title, dpi, 11, RGB(225, 234, 249), true,
@@ -2483,11 +2624,11 @@ private:
 
     void DrawReport(HDC dc, RECT client, UINT dpi)
     {
-        constexpr COLORREF background = RGB(14, 19, 28);
-        constexpr COLORREF panel = RGB(22, 30, 43);
-        constexpr COLORREF border = RGB(52, 67, 88);
-        constexpr COLORREF text = RGB(234, 241, 252);
-        constexpr COLORREF muted = RGB(145, 162, 187);
+        constexpr COLORREF background = RGB(8, 8, 8);
+        constexpr COLORREF panel = RGB(20, 20, 22);
+        constexpr COLORREF border = RGB(52, 52, 56);
+        constexpr COLORREF text = RGB(238, 240, 245);
+        constexpr COLORREF muted = RGB(155, 157, 170);
         const int margin = Scale(24, dpi);
         const int gap = Scale(12, dpi);
         const int width = client.right - client.left;
@@ -2499,12 +2640,12 @@ private:
 
         const int headerHeight = Scale(98, dpi);
         RECT header = {0, 0, width, headerHeight};
-        FillColor(dc, header, RGB(18, 25, 36));
+        FillColor(dc, header, RGB(15, 15, 17));
         RECT headerAccent = {0, header.bottom - Scale(2, dpi), width, header.bottom};
-        FillColor(dc, headerAccent, RGB(39, 140, 184));
+        FillColor(dc, headerAccent, RGB(0, 173, 181));
         RECT eyebrow = {margin, Scale(10, dpi), width - margin, Scale(28, dpi)};
         DrawTextUtf8(dc, "游戏会话性能报告", eyebrow, dpi, 8,
-                     RGB(68, 190, 237), true,
+                     RGB(0, 210, 252), true,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         if (!session_)
@@ -2517,12 +2658,16 @@ private:
                      gameName, dpi, 18, text, true,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         RECT process = {margin, Scale(63, dpi), leftHeaderRight, Scale(88, dpi)};
-        DrawTextUtf8(dc, session_->processName + "  ·  PID " + std::to_string(session_->processId),
+        DrawTextUtf8(dc, session_->processName + "  ·  PID " +
+                     std::to_string(session_->processId) + "  ·  " +
+                     session_->frameProvider,
                      process, dpi, 9, muted, false,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         const int rightLeft = width - margin - rightColumnWidth;
         RECT statusDot = {rightLeft, Scale(15, dpi), rightLeft + Scale(8, dpi), Scale(23, dpi)};
-        HBRUSH statusBrush = CreateSolidBrush(RGB(65, 210, 161));
+        HBRUSH statusBrush = CreateSolidBrush(
+            session_->frameProviderFallbackOccurred
+                ? RGB(244, 180, 92) : RGB(65, 210, 161));
         if (statusBrush) {
             const HGDIOBJ oldBrush = SelectObject(dc, statusBrush);
             const HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
@@ -2533,7 +2678,13 @@ private:
         }
         RECT statusText = {statusDot.right + Scale(7, dpi), Scale(8, dpi),
                            width - margin, Scale(31, dpi)};
-        DrawTextUtf8(dc, "报告已完成", statusText, dpi, 8, RGB(116, 221, 185), true,
+        DrawTextUtf8(dc,
+                     session_->frameProviderFallbackOccurred
+                         ? "报告已完成 · 数据源已回退"
+                         : "报告已完成 · 数据源正常",
+                     statusText, dpi, 8,
+                     session_->frameProviderFallbackOccurred
+                         ? RGB(244, 180, 92) : RGB(116, 221, 185), true,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         RECT durationLabel = {rightLeft, Scale(29, dpi), rightLeft + Scale(70, dpi), Scale(55, dpi)};
         DrawTextUtf8(dc, "游玩时长", durationLabel, dpi, 8, muted, false,
@@ -2650,7 +2801,9 @@ private:
         const int hardwareTop = detail.bottom - Scale(112, dpi);
         RECT path = {innerLeft, dividerTwo + Scale(27, dpi), innerRight,
                      showHardware ? hardwareTop - Scale(8, dpi) : detail.bottom - Scale(10, dpi)};
-        const CsvSaveSnapshot csv = GetCsvSaveSnapshot(*session_);
+        CsvSaveSnapshot csv = GetCsvSaveSnapshot(*session_);
+        if (saveRequestedSession_ == session_)
+            csv.state = CsvSaveState::Pending;
         std::string csvText;
         switch (csv.state) {
         case CsvSaveState::Pending:
@@ -2695,7 +2848,7 @@ private:
         }
 
         RECT footer = {0, footerTop, width, height};
-        FillColor(dc, footer, RGB(18, 24, 34));
+        FillColor(dc, footer, RGB(12, 12, 14));
         DrawLine(dc, 0, footerTop, width, footerTop, RGB(45, 58, 76), dpi);
         std::string footerStatus;
         switch (csv.state) {
@@ -2731,8 +2884,13 @@ private:
                          closeButton_.left - gap, buttonTop + buttonHeight};
         fileButton_ = {folderButton_.left - gap - fileWidth, buttonTop,
                        folderButton_.left - gap, buttonTop + buttonHeight};
-        DrawButton(dc, fileButton_, "打开记录文件", dpi, hoverFile_,
-                   csv.state == CsvSaveState::Saved, false);
+        const char* fileAction = csv.state == CsvSaveState::Saved
+            ? "打开记录文件" : csv.state == CsvSaveState::Failed
+                ? "重试保存 CSV" : csv.state == CsvSaveState::Pending
+                    ? "正在保存..." : "保存本局 CSV";
+        DrawButton(dc, fileButton_, fileAction, dpi, hoverFile_,
+                   csv.state == CsvSaveState::Saved ||
+                       CanSaveCsvManually(*session_, csv.state), false);
         DrawButton(dc, folderButton_, "打开记录文件夹", dpi, hoverFolder_, true, false);
         DrawButton(dc, closeButton_, "关闭", dpi, hoverClose_, true, true);
     }
@@ -2797,8 +2955,11 @@ private:
     {
         const bool close = PtInRect(&closeButton_, point) != FALSE;
         const bool folder = PtInRect(&folderButton_, point) != FALSE;
-        const bool file = session_ &&
-                          GetCsvSaveSnapshot(*session_).state == CsvSaveState::Saved &&
+        const CsvSaveState state = session_
+            ? GetCsvSaveSnapshot(*session_).state : CsvSaveState::Disabled;
+        const bool file = session_ && saveRequestedSession_ != session_ &&
+                          (state == CsvSaveState::Saved ||
+                           CanSaveCsvManually(*session_, state)) &&
                           PtInRect(&fileButton_, point) != FALSE;
         if (close == hoverClose_ && folder == hoverFolder_ && file == hoverFile_)
             return;
@@ -2850,10 +3011,17 @@ private:
                 Hide();
             } else if (PtInRect(&folderButton_, point)) {
                 OpenFolder();
-            } else if (session_ &&
-                       GetCsvSaveSnapshot(*session_).state == CsvSaveState::Saved &&
-                       PtInRect(&fileButton_, point)) {
-                OpenFile();
+            } else if (session_ && PtInRect(&fileButton_, point)) {
+                const CsvSaveState state = GetCsvSaveSnapshot(*session_).state;
+                if (state == CsvSaveState::Saved) {
+                    OpenFile();
+                } else if (saveRequestedSession_ != session_ &&
+                           CanSaveCsvManually(*session_, state)) {
+                    saveRequestedSession_ = session_;
+                    hoverFile_ = false;
+                    SetTimer(hwnd, 1, 250, nullptr);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
             }
             return 0;
         }
@@ -2869,7 +3037,7 @@ private:
         case WM_TIMER:
             if (wParam == 1 && session_) {
                 const CsvSaveSnapshot csv = GetCsvSaveSnapshot(*session_);
-                if (csv.state != CsvSaveState::Pending)
+                if (csv.state != CsvSaveState::Pending && saveRequestedSession_ != session_)
                     KillTimer(hwnd, 1);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
@@ -2914,6 +3082,7 @@ private:
 
     HWND hwnd_ = nullptr;
     std::shared_ptr<const SessionData> session_;
+    std::shared_ptr<const SessionData> saveRequestedSession_;
     RECT closeButton_ = {};
     RECT folderButton_ = {};
     RECT fileButton_ = {};
@@ -2943,6 +3112,8 @@ struct GameSessionReportFeature::Impl {
     std::shared_ptr<const SessionData> lastCompletedSession;
     StandaloneReportWindow standaloneReportWindow;
     int selectedPlotMetric = 0;
+    char historySearch[128] = {};
+    HistoryViewCache historyViewCache;
 
     std::mutex hardwareMutex;
     HardwareInfo hardwareInfo;
@@ -2961,10 +3132,12 @@ struct GameSessionReportFeature::Impl {
 
     mutable std::mutex historyMutex;
     std::condition_variable historyCondition;
-    std::vector<HistoryEntry> historyEntries;
+    std::shared_ptr<const HistoryEntries> historyEntries =
+        std::make_shared<const HistoryEntries>();
     std::shared_ptr<const SessionData> selectedHistorySession;
     std::filesystem::path selectedHistoryPath;
     std::filesystem::path pendingHistoryLoad;
+    HistoryView historyView = HistoryView::Automatic;
     std::thread historyThread;
     bool historyStarted = false;
     bool stopHistory = false;
@@ -2972,6 +3145,7 @@ struct GameSessionReportFeature::Impl {
     bool historyBusy = false;
     uint64_t historyGeneration = 0;
     std::string historyError;
+    std::string historyLoadError;
 
     void StartHardwareQuery()
     {
@@ -2999,11 +3173,25 @@ struct GameSessionReportFeature::Impl {
         return hardwareInfo;
     }
 
-    void HistoryWorkerLoop()
+    // Caller holds historyMutex. A late load cannot replace a newer user choice.
+    bool ApplyHistoryLoadLocked(uint64_t generation, const std::filesystem::path& path,
+                                std::shared_ptr<const SessionData> report,
+                                const std::string& error)
+    {
+        if (generation != historyGeneration || stopHistory || path.empty())
+            return false;
+        historyView = HistoryView::File;
+        selectedHistoryPath = path;
+        selectedHistorySession = std::move(report);
+        historyLoadError = error;
+        return true;
+    }
+
+    void HistoryWorkerLoop(const std::filesystem::path& directory)
     {
         for (;;) {
             bool refresh = false;
-            bool selectedLoaded = false;
+            bool automaticSelection = false;
             uint64_t requestGeneration = 0;
             std::filesystem::path requestedLoad;
             std::filesystem::path selectedPathSnapshot;
@@ -3020,29 +3208,18 @@ struct GameSessionReportFeature::Impl {
                 requestedLoad = std::move(pendingHistoryLoad);
                 pendingHistoryLoad.clear();
                 selectedPathSnapshot = selectedHistoryPath;
-                selectedLoaded = selectedHistorySession != nullptr;
+                automaticSelection = historyView == HistoryView::Automatic;
                 requestGeneration = historyGeneration;
                 historyBusy = true;
             }
 
             std::vector<HistoryEntry> scannedEntries;
             std::string scanError;
-            bool clearSelection = false;
             if (refresh) {
-                scannedEntries = ScanHistoryEntries(scanError);
-                const bool selectionStillExists =
-                    !selectedPathSnapshot.empty() &&
-                    std::any_of(scannedEntries.begin(), scannedEntries.end(),
-                                [&selectedPathSnapshot](const HistoryEntry& entry) {
-                                    return entry.path == selectedPathSnapshot;
-                                });
-                if (!selectionStillExists) {
-                    clearSelection = true;
-                    if (requestedLoad.empty() && !scannedEntries.empty())
-                        requestedLoad = scannedEntries.front().path;
-                } else if (!selectedLoaded && requestedLoad.empty()) {
-                    requestedLoad = selectedPathSnapshot;
-                }
+                scannedEntries = ScanHistoryEntries(scanError, directory);
+                if (automaticSelection && selectedPathSnapshot.empty() &&
+                    requestedLoad.empty() && !scannedEntries.empty())
+                    requestedLoad = scannedEntries.front().path;
             }
 
             std::shared_ptr<SessionData> loadedSession;
@@ -3050,29 +3227,22 @@ struct GameSessionReportFeature::Impl {
             if (!requestedLoad.empty())
                 loadedSession = LoadSessionCsv(requestedLoad, loadError);
 
+            const auto refreshedEntries = refresh
+                ? std::make_shared<const HistoryEntries>(std::move(scannedEntries)) : nullptr;
             {
                 std::lock_guard<std::mutex> lock(historyMutex);
-                if (refresh)
-                    historyEntries = std::move(scannedEntries);
-                if (requestGeneration == historyGeneration) {
-                    if (clearSelection && !loadedSession) {
-                        selectedHistorySession.reset();
-                        selectedHistoryPath.clear();
-                    }
-                    if (loadedSession) {
-                        selectedHistorySession = std::move(loadedSession);
-                        selectedHistoryPath = requestedLoad;
-                    }
-                    historyError = !loadError.empty() ? loadError : scanError;
-                } else if (!scanError.empty()) {
+                if (refresh) {
+                    historyEntries = refreshedEntries;
                     historyError = scanError;
                 }
+                ApplyHistoryLoadLocked(requestGeneration, requestedLoad,
+                                       std::move(loadedSession), loadError);
                 historyBusy = historyRefreshRequested || !pendingHistoryLoad.empty();
             }
         }
     }
 
-    void StartHistoryWorker()
+    void StartHistoryWorker(const std::filesystem::path& directory = ReportDirectory())
     {
         if (historyStarted)
             return;
@@ -3084,9 +3254,9 @@ struct GameSessionReportFeature::Impl {
             historyError.clear();
         }
         try {
-            historyThread = std::thread([this]() {
+            historyThread = std::thread([this, directory]() {
                 try {
-                    HistoryWorkerLoop();
+                    HistoryWorkerLoop(directory);
                 } catch (const std::exception& exception) {
                     std::lock_guard<std::mutex> lock(historyMutex);
                     historyBusy = false;
@@ -3097,6 +3267,7 @@ struct GameSessionReportFeature::Impl {
                     historyError = "历史记录线程异常停止";
                 }
             });
+            std::lock_guard<std::mutex> lock(historyMutex);
             historyStarted = true;
         } catch (const std::exception& exception) {
             std::lock_guard<std::mutex> lock(historyMutex);
@@ -3127,27 +3298,34 @@ struct GameSessionReportFeature::Impl {
         std::lock_guard<std::mutex> lock(historyMutex);
         if (!historyStarted || stopHistory)
             return;
+        if (historyView == HistoryView::File && selectedHistoryPath == path &&
+            historyBusy && !selectedHistorySession && historyLoadError.empty())
+            return;
         ++historyGeneration;
+        historyView = HistoryView::File;
+        selectedHistoryPath = path;
+        selectedHistorySession.reset();
         pendingHistoryLoad = path;
         historyBusy = true;
-        historyError.clear();
+        historyLoadError.clear();
         historyCondition.notify_one();
     }
 
     void SelectCurrentSession()
     {
         std::lock_guard<std::mutex> lock(historyMutex);
+        historyView = HistoryView::CurrentSession;
         selectedHistorySession.reset();
         selectedHistoryPath.clear();
         pendingHistoryLoad.clear();
         ++historyGeneration;
-        historyError.clear();
+        historyLoadError.clear();
     }
 
     bool HasHistory() const
     {
         std::lock_guard<std::mutex> lock(historyMutex);
-        return !historyEntries.empty() || selectedHistorySession != nullptr;
+        return !historyEntries->empty() || selectedHistorySession != nullptr;
     }
 
     void ResetCandidate()
@@ -3195,9 +3373,86 @@ struct GameSessionReportFeature::Impl {
             session->hardware.gpuName = context.gpuName;
         if (context.ramTotalGb > 0.0f)
             session->hardware.totalMemoryGb = context.ramTotalGb;
+        session->requestedFrameProvider =
+            RequestedFrameProviderName(context.frameDataSourceMode);
+        session->frameProvider = context.frameProviderName[0]
+            ? context.frameProviderName : "Legacy ETW";
+        session->frameAlgorithmVersion = context.frameAlgorithmVersion[0]
+            ? context.frameAlgorithmVersion : "legacy-etw-v1-golden";
+        session->presentMonVersion = context.presentMonVersion[0]
+            ? context.presentMonVersion : "N/A";
+        session->frameProviderFallbackOccurred =
+            context.frameProviderFallbackActive;
+        session->frameProviderDetail = "正常";
+        if (context.frameProviderFallbackActive &&
+            context.frameProviderDetail[0])
+            session->frameProviderDetail = context.frameProviderDetail;
         session->samples.reserve((std::min)(kMaxSamples, static_cast<size_t>(3600)));
         activeSession = std::move(session);
         ResetCandidate();
+    }
+
+    void CaptureFrameProviderMetadata(const FeatureContext& context,
+                                      const GameSessionSample& sample)
+    {
+        if (!activeSession)
+            return;
+        SessionData& session = *activeSession;
+        const std::string currentRequested =
+            RequestedFrameProviderName(context.frameDataSourceMode);
+        if (session.requestedFrameProvider != currentRequested) {
+            session.frameProviderDetail =
+                "会话中帧数据源设置发生变化；" + currentRequested;
+        } else if (context.frameProviderDetail[0] &&
+                   (context.frameProviderFallbackActive ||
+                    session.frameProviderDetail.empty())) {
+            session.frameProviderDetail = context.frameProviderDetail;
+        }
+        session.frameProviderFallbackOccurred =
+            session.frameProviderFallbackOccurred ||
+            context.frameProviderFallbackActive;
+        if (context.presentMonVersion[0])
+            session.presentMonVersion = context.presentMonVersion;
+        if (!sample.fpsValid)
+            return;
+        if (context.frameProviderSource ==
+            FeatureFrameProviderSource::PresentMon) {
+            ++session.presentMonFpsSampleCount;
+            if (context.frameAlgorithmVersion[0]) {
+                session.presentMonFrameAlgorithmVersion =
+                    context.frameAlgorithmVersion;
+            }
+        } else {
+            ++session.legacyFpsSampleCount;
+            if (context.frameAlgorithmVersion[0]) {
+                session.legacyFrameAlgorithmVersion =
+                    context.frameAlgorithmVersion;
+            }
+        }
+    }
+
+    void FinalizeFrameProviderMetadata(SessionData& session)
+    {
+        if (session.presentMonFpsSampleCount > 0 &&
+            session.legacyFpsSampleCount > 0) {
+            session.frameProvider = session.frameProviderFallbackOccurred
+                ? "PresentMon 实验 + Legacy ETW 自动回退"
+                : "PresentMon 实验 + Legacy ETW";
+            session.frameAlgorithmVersion =
+                session.presentMonFrameAlgorithmVersion + " + " +
+                session.legacyFrameAlgorithmVersion;
+        } else if (session.presentMonFpsSampleCount > 0) {
+            session.frameProvider = "PresentMon 实验";
+            session.frameAlgorithmVersion =
+                session.presentMonFrameAlgorithmVersion;
+        } else if (session.legacyFpsSampleCount > 0) {
+            session.frameProvider = session.frameProviderFallbackOccurred
+                ? "Legacy ETW（PresentMon 自动回退）" : "Legacy ETW";
+            session.frameAlgorithmVersion =
+                session.legacyFrameAlgorithmVersion;
+        }
+        if (session.frameProviderDetail.empty())
+            session.frameProviderDetail = "正常";
     }
 
     GameSessionSample MakeSample(const FeatureContext& context, ULONGLONG now) const
@@ -3271,6 +3526,7 @@ struct GameSessionReportFeature::Impl {
             return;
         activeSession->lastSampleTick = now;
         GameSessionSample sample = MakeSample(context, now);
+        CaptureFrameProviderMetadata(context, sample);
         MergeFrameTimeHistogram(*activeSession, context, sample.elapsedSeconds);
         AccumulateLiveSample(*activeSession, sample);
         if (activeSession->samples.size() >= kMaxSamples) {
@@ -3326,8 +3582,19 @@ struct GameSessionReportFeature::Impl {
 
                     std::string error;
                     bool success = false;
+                    std::filesystem::path writtenPath;
                     try {
-                        success = job.session && WriteCsvSafely(*job.session, error);
+                        if (job.session) {
+                            writtenPath = job.path;
+                            if (writtenPath.empty()) {
+                                const std::filesystem::path directory =
+                                    job.session->csvPath.empty() ? ReportDirectory()
+                                        : job.session->csvPath.parent_path();
+                                writtenPath = BuildCsvPath(*job.session, directory);
+                            }
+                            SetCsvSaveStatus(*job.session, CsvSaveState::Pending, writtenPath);
+                            success = WriteCsvSafely(*job.session, writtenPath, error);
+                        }
                     } catch (const std::exception& exception) {
                         error = std::string("保存报告异常：") + exception.what();
                     } catch (...) {
@@ -3336,7 +3603,7 @@ struct GameSessionReportFeature::Impl {
                     {
                         std::lock_guard<std::mutex> statusLock(writerStatusMutex);
                         if (success) {
-                            lastWrittenPath = job.session->csvPath;
+                            lastWrittenPath = writtenPath;
                             lastWriterError.clear();
                         } else {
                             lastWriterError = error.empty() ? "保存报告失败" : error;
@@ -3346,7 +3613,7 @@ struct GameSessionReportFeature::Impl {
                         SetCsvSaveStatus(
                             *job.session,
                             success ? CsvSaveState::Saved : CsvSaveState::Failed,
-                            success ? job.session->csvPath : std::filesystem::path{},
+                            success ? writtenPath : std::filesystem::path{},
                             success ? std::string{} :
                                 (error.empty() ? "保存报告失败" : error));
                     }
@@ -3366,25 +3633,41 @@ struct GameSessionReportFeature::Impl {
         return false;
     }
 
-    void QueueCsv(const std::shared_ptr<const SessionData>& session)
+    bool QueueCsv(const std::shared_ptr<const SessionData>& session)
     {
-        if (!session)
-            return;
+        if (!session || session->samples.empty())
+            return false;
         std::lock_guard<std::mutex> lock(writerMutex);
-        if (!EnsureWriterStartedLocked()) {
-            SetCsvSaveStatus(*session, CsvSaveState::Failed, {},
-                             "无法启动报告写入线程");
-            return;
-        }
-        if (writerQueue.size() >= 4) {
-            const std::string error = "报告写入队列已满，本局 CSV 未保存";
+        const CsvSaveSnapshot csv = GetCsvSaveSnapshot(*session);
+        if (!CanSaveCsvManually(*session, csv.state))
+            return false;
+        if (stopWriter || writerQueue.size() >= 4) {
+            const std::string error = stopWriter ? "报告写入器已关闭" :
+                "报告写入队列已满，请稍后重试";
             SetCsvSaveStatus(*session, CsvSaveState::Failed, {}, error);
             std::lock_guard<std::mutex> statusLock(writerStatusMutex);
             lastWriterError = error;
-            return;
+            return false;
         }
-        writerQueue.push_back(CsvJob{session});
+        if (!EnsureWriterStartedLocked()) {
+            SetCsvSaveStatus(*session, CsvSaveState::Failed, {},
+                             "无法启动报告写入线程");
+            return false;
+        }
+        // Manual saves allocate a collision-safe filename on the writer thread;
+        // failed saves choose a fresh path rather than overwriting an existing CSV.
+        const std::filesystem::path path = csv.state == CsvSaveState::Disabled
+            ? session->csvPath : std::filesystem::path{};
+        writerQueue.push_back(CsvJob{session, path});
+        SetCsvSaveStatus(*session, CsvSaveState::Pending, path);
         writerCondition.notify_one();
+        return true;
+    }
+
+    void ProcessSaveRequest()
+    {
+        if (auto session = standaloneReportWindow.ConsumeSaveRequest())
+            QueueCsv(session);
     }
 
     void FinalizeActive(ULONGLONG endTick, const SYSTEMTIME& endLocal,
@@ -3413,9 +3696,9 @@ struct GameSessionReportFeature::Impl {
             FinalizeLiveStatistics(session);
         else
             CalculateSessionStatistics(session);
+        FinalizeFrameProviderMetadata(session);
         if (saveCsv && !session.samples.empty()) {
             session.csvPath = BuildCsvPath(session);
-            SetCsvSaveStatus(session, CsvSaveState::Pending, session.csvPath);
         } else {
             session.csvPath.clear();
             SetCsvSaveStatus(session, CsvSaveState::Disabled);
@@ -3441,6 +3724,7 @@ struct GameSessionReportFeature::Impl {
 
     void Update(FeatureContext& context)
     {
+        ProcessSaveRequest();
         const ULONGLONG now = GetTickCount64();
         const bool targetEligible = !context.gameProcessExcludedFromSession &&
                                     context.gameProcessId != 0 &&
@@ -3565,11 +3849,416 @@ struct GameSessionReportFeature::Impl {
     }
 
 #if defined(FPSOVERLAY_UI_QA)
+    bool RunHistorySelfTest()
+    {
+        std::error_code fileError;
+        const auto temporaryRoot = std::filesystem::temp_directory_path(fileError);
+        if (fileError)
+            return false;
+        const auto directory = temporaryRoot /
+            (L"FPSOverlay_历史_QA_" + std::to_wstring(GetCurrentProcessId()) +
+             L"_" + std::to_wstring(GetTickCount64()));
+        if (!std::filesystem::create_directory(directory, fileError) || fileError)
+            return false;
+
+        Impl test;
+        const auto waitIdle = [](Impl& value) {
+            const ULONGLONG start = GetTickCount64();
+            while (GetTickCount64() - start < 5000) {
+                {
+                    std::lock_guard<std::mutex> lock(value.historyMutex);
+                    if (!value.historyBusy)
+                        return true;
+                }
+                Sleep(5);
+            }
+            return false;
+        };
+        const bool passed = [&]() {
+            auto report = std::make_shared<SessionData>();
+            report->gameName = "中文历史 QA";
+            report->processName = "测试游戏.exe";
+            report->startLocal.wYear = 2026;
+            report->startLocal.wMonth = 1;
+            report->startLocal.wDay = 1;
+            report->durationSeconds = 9.0;
+            GameSessionSample sample;
+            sample.elapsedSeconds = 31.0;
+            sample.fps = 100.0f;
+            sample.fpsValid = true;
+            report->samples.push_back(sample);
+            CalculateSessionStatistics(*report);
+            std::string error;
+            const auto firstPath = directory / L"甲.csv";
+            if (!WriteCsvSafely(*report, firstPath, error))
+                return false;
+            report->startLocal.wDay = 2;
+            report->durationSeconds = 100.0;
+            report->samples[0].fps = 9.0f;
+            CalculateSessionStatistics(*report);
+            const auto secondPath = directory / L"乙.csv";
+            if (!WriteCsvSafely(*report, secondPath, error))
+                return false;
+            report->startLocal.wDay = 3;
+            report->durationSeconds = 32.0;
+            report->samples[0].fpsValid = false;
+            CalculateSessionStatistics(*report);
+            const auto thirdPath = directory / L"丙.csv";
+            if (!WriteCsvSafely(*report, thirdPath, error))
+                return false;
+            // File modification order must not replace the session's start time.
+            std::filesystem::last_write_time(firstPath,
+                std::filesystem::file_time_type::clock::now() + std::chrono::hours(1),
+                fileError);
+            if (fileError)
+                return false;
+            const auto entries = std::make_shared<const HistoryEntries>(
+                ScanHistoryEntries(error, directory));
+            if (!error.empty() || entries->size() != 3 ||
+                entries->front().path != thirdPath || entries->front().fpsValid ||
+                entries->front().averageFps != "N/A")
+                return false;
+
+            HistoryViewCache view;
+            if (!view.Update(entries, "", HistorySortColumn::StartTime, true) ||
+                view.entries.front()->path != thirdPath ||
+                view.Update(entries, "", HistorySortColumn::StartTime, true))
+                return false;
+            view.Update(entries, "", HistorySortColumn::StartTime, false);
+            if (view.entries.front()->path != firstPath)
+                return false;
+            view.Update(entries, "", HistorySortColumn::Duration, false);
+            if (view.entries.front()->path != firstPath ||
+                view.entries.back()->path != secondPath)
+                return false;
+            view.Update(entries, "", HistorySortColumn::Duration, true);
+            if (view.entries.front()->path != secondPath)
+                return false;
+            view.Update(entries, "", HistorySortColumn::Fps, false);
+            if (view.entries.front()->path != secondPath ||
+                view.entries.back()->path != thirdPath)
+                return false;
+            view.Update(entries, "", HistorySortColumn::Fps, true);
+            if (view.entries.front()->path != firstPath ||
+                view.entries.back()->path != thirdPath)
+                return false;
+            view.Update(entries, "测试游戏 2026-01-02", HistorySortColumn::Fps, true);
+            if (view.entries.size() != 1 || view.entries.front()->path != secondPath)
+                return false;
+            view.Update(entries, "不存在", HistorySortColumn::StartTime, true);
+            if (!view.entries.empty())
+                return false;
+            HistoryEntry missing = entries->front();
+            missing.durationValid = false;
+            missing.startOrder = 0;
+            for (bool descending : {false, true}) {
+                if (!HistoryEntryLess(entries->front(), missing,
+                                      HistorySortColumn::Duration, descending) ||
+                    !HistoryEntryLess(entries->front(), missing,
+                                      HistorySortColumn::StartTime, descending) ||
+                    HistoryEntryLess(missing, missing, HistorySortColumn::Fps, descending))
+                    return false;
+            }
+
+            test.StartHistoryWorker(directory);
+            if (!waitIdle(test))
+                return false;
+            {
+                std::lock_guard<std::mutex> lock(test.historyMutex);
+                if (test.selectedHistoryPath != thirdPath || !test.selectedHistorySession)
+                    return false;
+            }
+            test.lastCompletedSession = report;
+            test.SelectCurrentSession();
+            test.QueueHistoryRefresh();
+            if (!waitIdle(test))
+                return false;
+            {
+                std::lock_guard<std::mutex> lock(test.historyMutex);
+                if (test.historyView != HistoryView::CurrentSession ||
+                    test.selectedHistorySession || !test.selectedHistoryPath.empty() ||
+                    test.lastCompletedSession != report)
+                    return false;
+            }
+            test.QueueHistoryLoad(firstPath);
+            if (!waitIdle(test))
+                return false;
+            std::shared_ptr<const SessionData> retained;
+            {
+                std::lock_guard<std::mutex> lock(test.historyMutex);
+                retained = test.selectedHistorySession;
+                if (!retained || test.selectedHistoryPath != firstPath)
+                    return false;
+            }
+            if (!std::filesystem::remove(firstPath, fileError) || fileError)
+                return false;
+            test.QueueHistoryRefresh();
+            if (!waitIdle(test))
+                return false;
+            {
+                std::lock_guard<std::mutex> lock(test.historyMutex);
+                if (test.selectedHistorySession != retained ||
+                    test.selectedHistoryPath != firstPath)
+                    return false;
+            }
+            test.QueueHistoryLoad(firstPath);
+            if (!waitIdle(test))
+                return false;
+            {
+                std::lock_guard<std::mutex> lock(test.historyMutex);
+                if (test.selectedHistorySession || test.selectedHistoryPath != firstPath ||
+                    test.historyLoadError.empty() || test.historyView != HistoryView::File)
+                    return false;
+            }
+            {
+                std::ofstream damaged(firstPath, std::ios::binary);
+                damaged << "broken CSV,without samples\n";
+                if (!damaged)
+                    return false;
+            }
+            test.QueueHistoryLoad(firstPath);
+            if (!waitIdle(test))
+                return false;
+            {
+                std::lock_guard<std::mutex> lock(test.historyMutex);
+                if (test.selectedHistorySession || test.historyLoadError.empty())
+                    return false;
+            }
+            if (!std::filesystem::remove(firstPath, fileError) || fileError)
+                return false;
+            // Retry succeeds after restoring the damaged file; no UI or production IO.
+            if (!WriteCsvSafely(*report, firstPath, error))
+                return false;
+            test.QueueHistoryLoad(firstPath);
+            if (!waitIdle(test))
+                return false;
+            {
+                std::lock_guard<std::mutex> lock(test.historyMutex);
+                if (!test.selectedHistorySession || !test.historyLoadError.empty())
+                    return false;
+            }
+            test.QueueHistoryLoad(secondPath);
+            test.QueueHistoryLoad(thirdPath);
+            if (!waitIdle(test))
+                return false;
+            {
+                std::lock_guard<std::mutex> lock(test.historyMutex);
+                if (test.selectedHistoryPath != thirdPath || !test.selectedHistorySession)
+                    return false;
+            }
+
+            // Deterministically replay late results in the opposite completion order.
+            Impl ordering;
+            ordering.historyStarted = true;
+            ordering.QueueHistoryLoad(firstPath);
+            const uint64_t older = ordering.historyGeneration;
+            ordering.QueueHistoryLoad(secondPath);
+            const uint64_t current = ordering.historyGeneration;
+            if (ordering.ApplyHistoryLoadLocked(older, firstPath, report, "stale") ||
+                !ordering.ApplyHistoryLoadLocked(current, secondPath, report, "") ||
+                ordering.selectedHistoryPath != secondPath)
+                return false;
+            ordering.SelectCurrentSession();
+            if (ordering.ApplyHistoryLoadLocked(current, secondPath, report, "stale") ||
+                ordering.historyView != HistoryView::CurrentSession ||
+                ordering.selectedHistorySession || !ordering.historyLoadError.empty())
+                return false;
+            ordering.stopHistory = true;
+            if (ordering.ApplyHistoryLoadLocked(ordering.historyGeneration,
+                                                firstPath, report, ""))
+                return false;
+            test.QueueHistoryRefresh();
+            test.QueueHistoryLoad(secondPath);
+            test.StopThreads();
+            return !test.historyThread.joinable();
+        }();
+        test.StopThreads();
+        // Only this test's newly-created directory is removed.
+        std::filesystem::remove_all(directory, fileError);
+        return passed && !fileError;
+    }
+
+    bool RunSaveRecoverySelfTest()
+    {
+        std::error_code fileError;
+        const std::filesystem::path temporaryRoot =
+            std::filesystem::temp_directory_path(fileError);
+        if (fileError)
+            return false;
+        const std::filesystem::path testDirectory = temporaryRoot /
+            (L"FPSOverlay_报告保存_QA_" + std::to_wstring(GetCurrentProcessId()) +
+             L"_" + std::to_wstring(GetTickCount64()));
+        // Cleanup below owns only this newly-created, isolated test directory.
+        if (!std::filesystem::create_directory(testDirectory, fileError) || fileError)
+            return false;
+
+        Impl test;
+        test.enabled = false;
+        auto session = std::make_shared<SessionData>();
+        session->gameName = "中文补存 QA";
+        session->processName = "测试游戏.exe";
+        session->startLocal = CurrentLocalTime();
+        session->endLocal = session->startLocal;
+        session->durationSeconds = 32.0;
+        session->csvPath = testDirectory / L"首次保存.csv";
+        GameSessionSample sample;
+        sample.elapsedSeconds = 31.0;
+        sample.fps = 60.0f;
+        sample.fpsValid = true;
+        session->samples.push_back(sample);
+        CalculateSessionStatistics(*session);
+        const std::string originalCsv = BuildCsv(*session);
+
+        const auto waitForState = [](const SessionData& report, CsvSaveState wanted) {
+            const ULONGLONG start = GetTickCount64();
+            while (GetTickCount64() - start < 5000) {
+                if (GetCsvSaveSnapshot(report).state == wanted)
+                    return true;
+                Sleep(10);
+            }
+            return false;
+        };
+        const bool passed = [&]() {
+            auto empty = std::make_shared<SessionData>();
+            if (test.QueueCsv(empty) ||
+                CanSaveCsvManually(*session, CsvSaveState::Pending) ||
+                CanSaveCsvManually(*session, CsvSaveState::Saved) ||
+                CanSaveCsvManually(*empty, CsvSaveState::Disabled))
+                return false;
+
+            // An existing .tmp directory forces an actual file-open failure.
+            std::filesystem::path blocker = session->csvPath;
+            blocker += L".tmp";
+            if (!std::filesystem::create_directory(blocker, fileError) || fileError ||
+                !test.QueueCsv(session) || !waitForState(*session, CsvSaveState::Failed))
+                return false;
+            const CsvSaveSnapshot failed = GetCsvSaveSnapshot(*session);
+            if (failed.error.empty() || !failed.path.empty() ||
+                !CanSaveCsvManually(*session, failed.state))
+                return false;
+            if (!test.QueueCsv(session) || test.QueueCsv(session) ||
+                !waitForState(*session, CsvSaveState::Saved))
+                return false;
+            const CsvSaveSnapshot saved = GetCsvSaveSnapshot(*session);
+            if (saved.path.empty() || saved.path.parent_path() != testDirectory ||
+                saved.path == session->csvPath || !saved.error.empty() ||
+                !std::filesystem::is_regular_file(saved.path, fileError) || fileError ||
+                test.QueueCsv(session) || BuildCsv(*session) != originalCsv)
+                return false;
+            std::string loadError;
+            const auto loaded = LoadSessionCsv(saved.path, loadError);
+            if (!loaded || !loadError.empty() || loaded->gameName != session->gameName ||
+                loaded->processName != session->processName)
+                return false;
+
+            // A Disabled report may be saved even while session recording is off.
+            auto manual = std::make_shared<SessionData>();
+            manual->gameName = session->gameName;
+            manual->processName = session->processName;
+            manual->startLocal = session->startLocal;
+            manual->endLocal = session->endLocal;
+            manual->samples.push_back(sample);
+            manual->csvPath = testDirectory / L"手动补存.csv";
+            if (!test.QueueCsv(manual) || test.QueueCsv(manual))
+                return false;
+            test.StopThreads();
+            const CsvSaveSnapshot flushed = GetCsvSaveSnapshot(*manual);
+            if (flushed.state != CsvSaveState::Saved || flushed.path != manual->csvPath ||
+                !std::filesystem::is_regular_file(flushed.path, fileError) || fileError)
+                return false;
+            auto afterStop = std::make_shared<SessionData>();
+            afterStop->samples.push_back(sample);
+            if (test.QueueCsv(afterStop) || test.writerThread.joinable() ||
+                GetCsvSaveSnapshot(*afterStop).state != CsvSaveState::Failed)
+                return false;
+
+            Impl fullQueue;
+            for (size_t index = 0; index < 4; ++index)
+                fullQueue.writerQueue.push_back(CsvJob{session, {}});
+            auto rejected = std::make_shared<SessionData>();
+            rejected->samples.push_back(sample);
+            const bool bounded = !fullQueue.QueueCsv(rejected) &&
+                !fullQueue.writerStarted && fullQueue.writerQueue.size() == 4 &&
+                GetCsvSaveSnapshot(*rejected).state == CsvSaveState::Failed;
+            fullQueue.writerQueue.clear();
+            if (!bounded)
+                return false;
+
+            auto concurrent = std::make_shared<SessionData>();
+            std::atomic<bool> done{false};
+            std::atomic<bool> coherent{true};
+            std::thread reader([&]() {
+                do {
+                    const CsvSaveSnapshot snapshot = GetCsvSaveSnapshot(*concurrent);
+                    if ((snapshot.state == CsvSaveState::Saved &&
+                         (snapshot.path != saved.path || !snapshot.error.empty())) ||
+                        (snapshot.state == CsvSaveState::Failed &&
+                         (!snapshot.path.empty() || snapshot.error != "QA error")))
+                        coherent.store(false, std::memory_order_relaxed);
+                } while (!done.load(std::memory_order_acquire));
+            });
+            for (size_t index = 0; index < 1000; ++index) {
+                SetCsvSaveStatus(*concurrent, CsvSaveState::Saved, saved.path);
+                SetCsvSaveStatus(*concurrent, CsvSaveState::Failed, {}, "QA error");
+            }
+            done.store(true, std::memory_order_release);
+            reader.join();
+            return coherent.load(std::memory_order_relaxed);
+        }();
+        test.StopThreads();
+        std::filesystem::remove_all(testDirectory, fileError);
+        return passed && !fileError;
+    }
+
     bool RunLifecycleSelfTest()
     {
         if (NormalizeGameDisplayName("系统托盘溢出窗口。", "qa-game.exe") !=
                 "qa-game.exe" ||
             NormalizeGameDisplayName("QA Game", "qa-game.exe") != "QA Game") {
+            return false;
+        }
+
+        Impl providerTest;
+        providerTest.activeSession = std::make_unique<SessionData>();
+        FeatureContext providerContext;
+        providerContext.frameDataSourceMode = 1;
+        providerContext.frameProviderSource =
+            FeatureFrameProviderSource::PresentMon;
+        snprintf(providerContext.frameProviderName,
+                 sizeof(providerContext.frameProviderName), "%s",
+                 "PresentMon 实验");
+        snprintf(providerContext.frameAlgorithmVersion,
+                 sizeof(providerContext.frameAlgorithmVersion), "%s",
+                 "presentmon-console-v1");
+        snprintf(providerContext.presentMonVersion,
+                 sizeof(providerContext.presentMonVersion), "%s", "2.4.1");
+        GameSessionSample providerSample;
+        providerSample.fps = 120.0f;
+        providerSample.fpsValid = true;
+        providerTest.CaptureFrameProviderMetadata(providerContext,
+                                                  providerSample);
+        providerContext.frameProviderSource =
+            FeatureFrameProviderSource::LegacyEtw;
+        providerContext.frameProviderFallbackActive = true;
+        snprintf(providerContext.frameAlgorithmVersion,
+                 sizeof(providerContext.frameAlgorithmVersion), "%s",
+                 "legacy-etw-v1-golden");
+        snprintf(providerContext.frameProviderDetail,
+                 sizeof(providerContext.frameProviderDetail), "%s",
+                 "simulated PresentMon timeout");
+        providerTest.CaptureFrameProviderMetadata(providerContext,
+                                                  providerSample);
+        providerTest.FinalizeFrameProviderMetadata(
+            *providerTest.activeSession);
+        if (providerTest.activeSession->presentMonFpsSampleCount != 1 ||
+            providerTest.activeSession->legacyFpsSampleCount != 1 ||
+            !providerTest.activeSession->frameProviderFallbackOccurred ||
+            providerTest.activeSession->frameProvider.find("自动回退") ==
+                std::string::npos ||
+            providerTest.activeSession->frameAlgorithmVersion.find(
+                "presentmon-console-v1") == std::string::npos ||
+            providerTest.activeSession->frameAlgorithmVersion.find(
+                "legacy-etw-v1-golden") == std::string::npos) {
             return false;
         }
 
@@ -3763,6 +4452,15 @@ struct GameSessionReportFeature::Impl {
         session->endLocal = session->startLocal;
         session->durationSeconds = 32.0;
         session->fpsStatisticsVersion = 0;
+        session->requestedFrameProvider = "PresentMon 实验模式";
+        session->frameProvider = "PresentMon 实验 + Legacy ETW 自动回退";
+        session->frameAlgorithmVersion =
+            "presentmon-console-v1 + legacy-etw-v1-golden";
+        session->presentMonVersion = "2.4.1";
+        session->legacyFpsSampleCount = 1;
+        session->presentMonFpsSampleCount = 1;
+        session->frameProviderFallbackOccurred = true;
+        session->frameProviderDetail = "QA 自动回退";
         GameSessionSample startupSample;
         startupSample.elapsedSeconds = 2.0;
         startupSample.fps = 1598.4f;
@@ -3790,13 +4488,17 @@ struct GameSessionReportFeature::Impl {
         const bool formulaEscapingValid =
             csvText.find("游戏名称,'=1+1 中文路径 QA") != std::string::npos &&
             csvText.find("游戏进程,'@测试游戏.exe") != std::string::npos;
+        const bool providerMetadataValid =
+            csvText.find("实际帧数据源,PresentMon 实验 + Legacy ETW 自动回退") !=
+                std::string::npos &&
+            csvText.find("PresentMon版本,2.4.1") != std::string::npos &&
+            csvText.find("Provider自动回退,是") != std::string::npos;
         const std::filesystem::path firstCollisionPath = BuildCsvPath(*session);
         const std::filesystem::path secondCollisionPath = BuildCsvPath(*session);
         const bool collisionProtectionValid =
             firstCollisionPath != secondCollisionPath;
         session->csvPath = ReportDirectory() /
             (L"QA_中文路径_" + std::to_wstring(GetCurrentProcessId()) + L".csv");
-        SetCsvSaveStatus(*session, CsvSaveState::Pending, session->csvPath);
         test.QueueCsv(session);
         test.StopThreads();
         const CsvSaveSnapshot savedStatus = GetCsvSaveSnapshot(*session);
@@ -3821,9 +4523,14 @@ struct GameSessionReportFeature::Impl {
         return validBom && savedStatus.state == CsvSaveState::Saved &&
                savedStatus.path == session->csvPath &&
                energyUnitValid && formulaEscapingValid &&
+               providerMetadataValid &&
                collisionProtectionValid && test.lastWriterError.empty() && loaded &&
                loaded->gameName == session->gameName &&
                loaded->processName == session->processName &&
+               loaded->frameProvider == session->frameProvider &&
+               loaded->frameAlgorithmVersion == session->frameAlgorithmVersion &&
+               loaded->presentMonVersion == session->presentMonVersion &&
+               loaded->frameProviderFallbackOccurred &&
                loaded->samples.size() == session->samples.size() &&
                loadedFps && loadedFps->validSamples == 1 &&
                std::fabs(loadedFps->average - 60.0) < 0.0001 &&
@@ -3894,6 +4601,17 @@ bool GameSessionReportFeature::SaveCsv() const
     return impl_->saveCsv;
 }
 
+#if defined(FPSOVERLAY_UI_QA)
+bool GameSessionReportFeature::RunHeadlessSelfTests()
+{
+    if (!RunStatisticsSelfTest())
+        return false;
+    Impl test;
+    return test.RunLifecycleSelfTest() && test.RunSaveRecoverySelfTest() &&
+           test.RunHistorySelfTest();
+}
+#endif
+
 void GameSessionReportFeature::Init()
 {
 #if defined(FPSOVERLAY_UI_QA)
@@ -3910,6 +4628,30 @@ void GameSessionReportFeature::Init()
         impl_->StartHardwareQuery();
 }
 
+#if defined(FPSOVERLAY_UI_QA)
+void GameSessionReportFeature::PrepareUiPreview()
+{
+    // Only read report fixtures next to the QA executable; no hardware query.
+    impl_->StartHistoryWorker();
+    wchar_t saveState[16] = {};
+    if (GetEnvironmentVariableW(L"FPSOVERLAY_UI_QA_REPORT_SAVE_STATE", saveState,
+                               static_cast<DWORD>(std::size(saveState))) > 0 &&
+        (wcscmp(saveState, L"disabled") == 0 || wcscmp(saveState, L"failed") == 0)) {
+        std::string error;
+        auto report = LoadSessionCsv(ExecutableDirectory() / L"uiqa-save-fixture.csv", error);
+        if (report) {
+            report->csvPath.clear();
+            SetCsvSaveStatus(*report, wcscmp(saveState, L"failed") == 0
+                ? CsvSaveState::Failed : CsvSaveState::Disabled, {},
+                wcscmp(saveState, L"failed") == 0 ? "QA 模拟写入失败" : "");
+            impl_->lastCompletedSession = std::move(report);
+            impl_->saveCsv = false;
+            impl_->SelectCurrentSession();
+        }
+    }
+}
+#endif
+
 void GameSessionReportFeature::Update(FeatureContext& context)
 {
     impl_->Update(context);
@@ -3919,14 +4661,14 @@ bool GameSessionReportFeature::DrawSettings(FeatureContext&)
 {
     bool changed = false;
     bool featureEnabled = impl_->enabled;
-    if (ImGui::Checkbox("启用游戏性能报告", &featureEnabled)) {
+    if (SettingsUi::CheckboxRow("启用游戏性能报告", &featureEnabled)) {
         setEnabled(featureEnabled);
         changed = true;
     }
     ImGui::BeginDisabled(!impl_->enabled);
-    if (ImGui::Checkbox("游戏结束后自动打开报告", &impl_->autoOpen))
+    if (SettingsUi::CheckboxRow("游戏结束后自动打开报告", &impl_->autoOpen))
         changed = true;
-    if (ImGui::Checkbox("自动保存 CSV", &impl_->saveCsv))
+    if (SettingsUi::CheckboxRow("自动保存 CSV", &impl_->saveCsv))
         changed = true;
     ImGui::EndDisabled();
 
@@ -3943,9 +4685,9 @@ bool GameSessionReportFeature::DrawSettings(FeatureContext&)
     } else {
         SettingsUi::Status("最近报告：", "暂无记录", false);
     }
-    if (ImGui::Button("查看最近一次游戏报告", ImVec2(-1.0f, 0.0f)))
+    if (SettingsUi::PrimaryButton("查看最近一次游戏报告", ImVec2(-1.0f, 0.0f)))
         impl_->openRequested.store(true, std::memory_order_release);
-    SettingsUi::MutedWrapped("每秒从现有监控缓存采样一次；不会主动查询传感器，也不会改变 Overlay 布局。关闭功能会丢弃尚未结束的会话。");
+    SettingsUi::HelpItem("会话记录说明", "每秒从现有监控缓存采样一次；不会主动查询传感器，也不会改变 Overlay 布局。关闭功能会丢弃尚未结束的会话。");
     return changed;
 }
 
@@ -3955,44 +4697,33 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
     if (SettingsUi::BeginCard("##game_report_options", "报告设置",
                                "本地记录策略")) {
         bool featureEnabled = impl_->enabled;
-        const float optionTextWidth = (std::max)(
-            ImGui::CalcTextSize("结束后自动打开").x,
-            (std::max)(ImGui::CalcTextSize("启用会话报告").x,
-                       ImGui::CalcTextSize("自动保存 CSV").x));
-        const float optionMinimumWidth = optionTextWidth + ImGui::GetFrameHeight() +
-                                         ImGui::GetStyle().CellPadding.x * 2.0f;
-        const int optionColumns =
-            ImGui::GetContentRegionAvail().x >= optionMinimumWidth * 3.0f ? 3 : 1;
-        if (ImGui::BeginTable("##game_report_options_grid", optionColumns,
-                              ImGuiTableFlags_SizingStretchSame)) {
-            ImGui::TableNextColumn();
-            if (ImGui::Checkbox("启用会话报告##report_page", &featureEnabled)) {
-                setEnabled(featureEnabled);
-                changed = true;
-            }
-            ImGui::TableNextColumn();
-            ImGui::BeginDisabled(!impl_->enabled);
-            if (ImGui::Checkbox("结束后自动打开##report_page", &impl_->autoOpen))
-                changed = true;
-            ImGui::EndDisabled();
-            ImGui::TableNextColumn();
-            ImGui::BeginDisabled(!impl_->enabled);
-            if (ImGui::Checkbox("自动保存 CSV##report_page", &impl_->saveCsv))
-                changed = true;
-            ImGui::EndDisabled();
-            ImGui::EndTable();
+        if (SettingsUi::CheckboxRow("启用会话报告##report_page", &featureEnabled)) {
+            setEnabled(featureEnabled);
+            changed = true;
         }
-        if (impl_->activeSession)
+        ImGui::BeginDisabled(!impl_->enabled);
+        if (SettingsUi::CheckboxRow("结束后自动打开##report_page", &impl_->autoOpen))
+            changed = true;
+        if (SettingsUi::CheckboxRow("自动保存 CSV##report_page", &impl_->saveCsv))
+            changed = true;
+        ImGui::EndDisabled();
+        if (!impl_->enabled)
+            SettingsUi::Status("记录状态：", "记录已关闭", false);
+        else if (impl_->activeSession)
             SettingsUi::Status("记录状态：", "游戏会话进行中", true);
+        else if (impl_->candidatePid != 0)
+            SettingsUi::Status("记录状态：", "正在确认游戏目标", false);
         else
             SettingsUi::Status("记录状态：", "等待稳定游戏目标", false);
     }
     SettingsUi::EndCard();
 
-    std::vector<HistoryEntry> historyEntries;
+    std::shared_ptr<const HistoryEntries> historyEntries;
     std::shared_ptr<const SessionData> historyReport;
     std::filesystem::path selectedHistoryPath;
     std::string historyError;
+    std::string historyLoadError;
+    HistoryView historyView = HistoryView::Automatic;
     bool historyBusy = false;
     {
         std::lock_guard<std::mutex> lock(impl_->historyMutex);
@@ -4000,12 +4731,14 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
         historyReport = impl_->selectedHistorySession;
         selectedHistoryPath = impl_->selectedHistoryPath;
         historyError = impl_->historyError;
+        historyLoadError = impl_->historyLoadError;
+        historyView = impl_->historyView;
         historyBusy = impl_->historyBusy;
     }
 
     char historySubtitle[64] = {};
     snprintf(historySubtitle, sizeof(historySubtitle), "最近 100 份本地 CSV · 已找到 %zu 份",
-             historyEntries.size());
+             historyEntries->size());
     if (SettingsUi::BeginCard("##game_report_history", "历史记录",
                                historySubtitle)) {
         const bool canSelectLatest =
@@ -4024,12 +4757,12 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
         const bool allActionsFit = canSelectLatest && firstTwoFit &&
             refreshWidth + folderWidth + latestWidth + toolbarSpacing * 2.0f <= toolbarWidth;
         ImGui::BeginDisabled(historyBusy);
-        if (ImGui::Button("刷新记录"))
+        if (SettingsUi::OutlineButton("刷新记录"))
             impl_->QueueHistoryRefresh();
         ImGui::EndDisabled();
         if (firstTwoFit)
             ImGui::SameLine();
-        if (ImGui::Button("打开记录文件夹##history")) {
+        if (SettingsUi::OutlineButton("打开记录文件夹##history")) {
             const std::filesystem::path folder = ReportDirectory();
             std::error_code directoryError;
             std::filesystem::create_directories(folder, directoryError);
@@ -4043,10 +4776,31 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
                 impl_->SelectCurrentSession();
         }
 
+        SettingsUi::SearchField("##history_search", "搜索游戏、进程或日期...",
+                                impl_->historySearch, sizeof(impl_->historySearch));
+        HistoryViewCache& view = impl_->historyViewCache;
+        view.Update(historyEntries, impl_->historySearch, view.column, view.descending);
+        const auto& visibleEntries = view.entries;
+        if (impl_->historySearch[0])
+            SettingsUi::Muted("匹配 %zu / %zu 份记录", visibleEntries.size(), historyEntries->size());
+
         if (historyBusy)
             SettingsUi::Muted("正在读取历史记录…");
-        if (!historyError.empty())
-            ImGui::TextColored(SettingsUi::Warning(), "%s", historyError.c_str());
+        if (!historyError.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, SettingsUi::Warning());
+            ImGui::TextWrapped("%s", historyError.c_str());
+            ImGui::PopStyleColor();
+        }
+        if (!historyLoadError.empty()) {
+            const std::string filename = WideToUtf8(selectedHistoryPath.filename().wstring());
+            ImGui::PushStyleColor(ImGuiCol_Text, SettingsUi::Warning());
+            ImGui::TextWrapped("%s：%s", filename.c_str(), historyLoadError.c_str());
+            ImGui::PopStyleColor();
+            ImGui::BeginDisabled(historyBusy);
+            if (SettingsUi::OutlineButton("重试读取"))
+                impl_->QueueHistoryLoad(selectedHistoryPath);
+            ImGui::EndDisabled();
+        }
 
         const ImGuiStyle& historyStyle = ImGui::GetStyle();
         const float historyRowHeight =
@@ -4056,7 +4810,8 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
             ImGui::GetTextLineHeightWithSpacing() + historyStyle.CellPadding.y * 2.0f;
         constexpr float visibleHistoryRows = 4.0f;
         const float historyTableHeight =
-            historyHeaderHeight + historyRowHeight * visibleHistoryRows + 2.0f;
+            historyHeaderHeight + historyRowHeight * visibleHistoryRows +
+            historyStyle.ScrollbarSize + 2.0f;
         const float actionColumnWidth =
             (std::max)(ImGui::CalcTextSize("操作").x,
                        ImGui::CalcTextSize("查看").x +
@@ -4071,31 +4826,51 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
                        ImGui::CalcTextSize("99 小时 59 分钟 59 秒").x) +
             historyStyle.CellPadding.x * 2.0f;
         const float startColumnWidth =
-            ImGui::CalcTextSize("2026-07-16 17:28:15").x +
+            ImGui::CalcTextSize("2026-07-16 17:28:15").x + ImGui::GetFontSize() +
             historyStyle.CellPadding.x * 2.0f;
-        if (historyEntries.empty()) {
+        if (historyEntries->empty()) {
             SettingsUi::MutedWrapped("暂无已保存的游戏报告。新会话结束并成功保存 CSV 后会自动出现在这里。");
+        } else if (visibleEntries.empty()) {
+            SettingsUi::MutedWrapped("没有匹配的游戏记录");
         } else if (ImGui::BeginTable(
                        "##game_report_history_table", 5,
                        ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
                            ImGuiTableFlags_SizingStretchProp |
-                           ImGuiTableFlags_ScrollY,
-                       ImVec2(0.0f, historyTableHeight))) {
+                           ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX |
+                           ImGuiTableFlags_Sortable,
+                       ImVec2(0.0f, historyTableHeight),
+                       (std::max)(ImGui::GetContentRegionAvail().x,
+                           startColumnWidth + durationColumnWidth + fpsColumnWidth +
+                           actionColumnWidth + ImGui::GetFontSize() * 14.0f))) {
             ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableSetupColumn("游戏", ImGuiTableColumnFlags_WidthStretch, 2.2f);
-            ImGui::TableSetupColumn("开始时间", ImGuiTableColumnFlags_WidthFixed,
-                                    startColumnWidth);
+            ImGui::TableSetupColumn("游戏", ImGuiTableColumnFlags_WidthStretch |
+                                    ImGuiTableColumnFlags_NoSort, 2.2f);
+            ImGui::TableSetupColumn("开始时间", ImGuiTableColumnFlags_WidthFixed |
+                                    ImGuiTableColumnFlags_DefaultSort |
+                                    ImGuiTableColumnFlags_PreferSortDescending,
+                                    startColumnWidth,
+                                    static_cast<ImGuiID>(HistorySortColumn::StartTime));
             ImGui::TableSetupColumn("时长", ImGuiTableColumnFlags_WidthFixed,
-                                    durationColumnWidth);
+                                    durationColumnWidth,
+                                    static_cast<ImGuiID>(HistorySortColumn::Duration));
             ImGui::TableSetupColumn("平均 FPS", ImGuiTableColumnFlags_WidthFixed,
-                                    fpsColumnWidth);
-            ImGui::TableSetupColumn("操作", ImGuiTableColumnFlags_WidthFixed,
+                                    fpsColumnWidth + ImGui::GetFontSize(),
+                                    static_cast<ImGuiID>(HistorySortColumn::Fps));
+            ImGui::TableSetupColumn("操作", ImGuiTableColumnFlags_WidthFixed |
+                                    ImGuiTableColumnFlags_NoSort,
                                     actionColumnWidth);
             ImGui::TableHeadersRow();
-            for (const HistoryEntry& entry : historyEntries) {
+            if (ImGuiTableSortSpecs* sort = ImGui::TableGetSortSpecs();
+                sort && sort->SpecsCount > 0) {
+                view.Update(historyEntries, impl_->historySearch,
+                    static_cast<HistorySortColumn>(sort->Specs[0].ColumnUserID),
+                    sort->Specs[0].SortDirection == ImGuiSortDirection_Descending);
+                sort->SpecsDirty = false;
+            }
+            for (const HistoryEntry* visible : visibleEntries) {
+                const HistoryEntry& entry = *visible;
                 const std::string pathId = WideToUtf8(entry.path.wstring());
-                const bool selected = entry.path == selectedHistoryPath &&
-                                      historyReport != nullptr;
+                const bool selected = entry.path == selectedHistoryPath;
                 ImGui::PushID(pathId.c_str());
                 ImGui::TableNextRow(ImGuiTableRowFlags_None, historyRowHeight);
                 if (selected) {
@@ -4103,6 +4878,13 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
                                            IM_COL32(23, 30, 40, 245));
                 }
                 ImGui::TableNextColumn();
+                const ImVec2 titlePosition = ImGui::GetCursorScreenPos();
+                if (ImGui::Selectable("##history_row", selected,
+                        ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap,
+                        ImVec2(0.0f, historyRowHeight - historyStyle.CellPadding.y * 2.0f)) &&
+                    !selected)
+                    impl_->QueueHistoryLoad(entry.path);
+                ImGui::SetCursorScreenPos(titlePosition);
                 if (selected) {
                     const ImVec2 marker = ImGui::GetCursorScreenPos();
                     ImGui::GetWindowDrawList()->AddRectFilled(
@@ -4110,11 +4892,9 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
                         ImVec2(marker.x - 5.0f,
                                marker.y + ImGui::GetTextLineHeight() * 2.0f + 7.0f),
                         ImGui::ColorConvertFloat4ToU32(SettingsUi::Accent()), 1.0f);
-                    ImGui::TextColored(SettingsUi::TextColor(), "%s", entry.gameName.c_str());
-                } else {
-                    ImGui::TextUnformatted(entry.gameName.c_str());
                 }
-                SettingsUi::Muted("%s", entry.processName.c_str());
+                SettingsUi::ElidedText(entry.gameName.c_str());
+                SettingsUi::ElidedText(entry.processName.c_str(), SettingsUi::MutedColor());
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(entry.startTime.c_str());
                 ImGui::TableNextColumn();
@@ -4123,12 +4903,13 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
                 ImGui::TextUnformatted(entry.averageFps.c_str());
                 ImGui::TableNextColumn();
                 if (selected) {
-                    ImGui::TextColored(SettingsUi::Accent(), "当前");
+                    ImGui::TextColored(historyLoadError.empty() ? SettingsUi::Accent()
+                                                               : SettingsUi::Warning(),
+                        "%s", historyReport ? "已选" :
+                            (!historyLoadError.empty() ? "失败" : "读取中"));
                 } else {
-                    ImGui::BeginDisabled(historyBusy);
-                    if (ImGui::Button("查看"))
+                    if (SettingsUi::PrimaryButton("查看"))
                         impl_->QueueHistoryLoad(entry.path);
-                    ImGui::EndDisabled();
                 }
                 ImGui::PopID();
             }
@@ -4137,13 +4918,24 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
     }
     SettingsUi::EndCard();
 
-    const std::shared_ptr<const SessionData> report =
-        historyReport ? historyReport : impl_->lastCompletedSession;
+    const std::shared_ptr<const SessionData> report = historyView == HistoryView::File
+        ? historyReport : impl_->lastCompletedSession;
     if (!report) {
-        if (SettingsUi::BeginCard("##game_report_empty", "暂无游戏报告")) {
-            SettingsUi::MutedWrapped(historyBusy
-                ? "正在后台读取最新的历史报告。"
-                : "识别到稳定游戏目标 2 秒后开始记录。游戏结束或目标连续丢失 5 秒后生成报告；不足 30 秒的会话不会自动弹出。");
+        if (SettingsUi::BeginCard("##game_report_empty",
+                                  historyView == HistoryView::File
+                                      ? "所选游戏报告" : "暂无游戏报告")) {
+            if (historyView == HistoryView::File) {
+                SettingsUi::MutedWrapped("%s",
+                    WideToUtf8(selectedHistoryPath.filename().wstring()).c_str());
+                SettingsUi::MutedWrapped(!historyLoadError.empty()
+                    ? "记录读取失败，未显示其他场次的数据。"
+                    : "正在后台读取所选报告。");
+            } else {
+                SettingsUi::MutedWrapped(historyBusy
+                    ? "正在后台读取最新的历史报告。"
+                    : (impl_->activeSession ? "本局游戏正在记录，尚未生成报告。"
+                                            : "暂无已完成的游戏性能记录。"));
+            }
         }
         SettingsUi::EndCard();
         return changed;
@@ -4156,19 +4948,21 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
         const std::string startText = FormatLocalTime(report->startLocal);
         const std::string endText = FormatLocalTime(report->endLocal);
         const std::string durationText = FormatDuration(report->durationSeconds);
-        const float shortLabelWidth = ImGui::CalcTextSize("覆盖率").x + 8.0f;
-        const float longLabelWidth = ImGui::CalcTextSize("数据来源").x + 8.0f;
+        const float shortLabelWidth = ImGui::CalcTextSize("PresentMon 版本").x + 8.0f;
+        const float longLabelWidth = ImGui::CalcTextSize("PresentMon 版本").x + 8.0f;
         const float summaryValueWidth = (std::max)(
             ImGui::CalcTextSize(startText.c_str()).x,
             (std::max)(ImGui::CalcTextSize(endText.c_str()).x,
-                       ImGui::CalcTextSize(powerSourceLabel).x));
+                       (std::max)(ImGui::CalcTextSize(powerSourceLabel).x,
+                                  ImGui::CalcTextSize(
+                                      report->frameProvider.c_str()).x)));
         const float wideSummaryMinimum = shortLabelWidth + longLabelWidth +
             summaryValueWidth * 2.0f + ImGui::GetStyle().CellPadding.x * 8.0f + 24.0f;
         const bool wideSummary =
             ImGui::GetContentRegionAvail().x >= wideSummaryMinimum;
         const int summaryColumns = wideSummary ? 4 : 2;
         if (ImGui::BeginTable("##game_report_session_summary", summaryColumns,
-                              ImGuiTableFlags_SizingStretchProp)) {
+                              ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
             if (wideSummary) {
                 ImGui::TableSetupColumn("##summary_label_1", ImGuiTableColumnFlags_WidthFixed,
                                         shortLabelWidth);
@@ -4183,7 +4977,7 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
             }
             const auto label = [](const char* text) {
                 ImGui::TableNextColumn();
-                SettingsUi::Muted("%s", text);
+                SettingsUi::MutedWrapped("%s", text);
             };
             label("开始");
             ImGui::TableNextColumn();
@@ -4208,12 +5002,33 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
             ImGui::TextColored(report->powerCoveragePercent >= 80.0
                                    ? SettingsUi::Success() : SettingsUi::Warning(),
                                "%.1f%%", report->powerCoveragePercent);
-            label("数据来源");
+            label("功耗来源");
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(
                 Stats(*report, MetricId::SystemPower).validSamples > 0
                     ? powerSourceLabel : "N/A");
+            label("帧数据源");
+            ImGui::TableNextColumn();
+            ImGui::TextWrapped("%s", report->frameProvider.c_str());
+            label("降级状态");
+            ImGui::TableNextColumn();
+            ImGui::TextColored(
+                report->frameProviderFallbackOccurred
+                    ? SettingsUi::Warning() : SettingsUi::Success(),
+                "%s", report->frameProviderFallbackOccurred
+                    ? "本局发生自动回退" : "未发生回退");
+            label("PresentMon 版本");
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(report->presentMonVersion.c_str());
+            label("算法版本");
+            ImGui::TableNextColumn();
+            ImGui::TextWrapped("%s", report->frameAlgorithmVersion.c_str());
             ImGui::EndTable();
+        }
+        if (!report->frameProviderDetail.empty() &&
+            report->frameProviderDetail != "正常") {
+            SettingsUi::MutedWrapped("Provider 状态：%s",
+                                     report->frameProviderDetail.c_str());
         }
         if (report->powerCoveragePercent < 80.0) {
             ImGui::PushTextWrapPos(0.0f);
@@ -4268,7 +5083,7 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
                 ImGui::EndTooltip();
             }
             ImGui::TableNextColumn();
-            if (ImGui::Button("打开文件夹")) {
+            if (SettingsUi::OutlineButton("打开文件夹")) {
                 const std::filesystem::path folder = csv.path.empty()
                     ? ReportDirectory() : csv.path.parent_path();
                 ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -4282,7 +5097,7 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
                 ImGui::TextWrapped("%s", csvPath.c_str());
                 ImGui::EndTooltip();
             }
-            if (ImGui::Button("打开文件夹")) {
+            if (SettingsUi::OutlineButton("打开文件夹")) {
                 const std::filesystem::path folder = csv.path.empty()
                     ? ReportDirectory() : csv.path.parent_path();
                 ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr,
@@ -4290,8 +5105,16 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
             }
         }
         if (csv.state == CsvSaveState::Failed && !csv.error.empty()) {
-            ImGui::TextColored(SettingsUi::Warning(), "CSV 保存失败：%s",
-                               csv.error.c_str());
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(SettingsUi::Warning(), "CSV 保存失败：%s", csv.error.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        if (csv.state == CsvSaveState::Disabled || csv.state == CsvSaveState::Failed) {
+            ImGui::BeginDisabled(report->samples.empty());
+            if (SettingsUi::OutlineButton(csv.state == CsvSaveState::Failed
+                    ? "重试保存 CSV##report" : "保存本局 CSV##report"))
+                impl_->QueueCsv(report);
+            ImGui::EndDisabled();
         }
     }
     SettingsUi::EndCard();
@@ -4319,52 +5142,49 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
     const std::string powerValue = FormatMetricAverage(systemPower, " W", 1);
     const std::string powerDetail =
         report->energyIncludesEstimate ? "软件估算" : "真实传感器";
-    const float tileAreaWidth = ImGui::GetContentRegionAvail().x;
-    const auto tileTextWidth = [](const char* label, const std::string& value,
-                                  const std::string& detail) {
-        return (std::max)(ImGui::CalcTextSize(label).x,
-                          (std::max)(ImGui::CalcTextSize(value.c_str()).x,
-                                     ImGui::CalcTextSize(detail.c_str()).x));
-    };
-    float tileMinimumWidth = ImGui::GetFontSize() * 8.5f;
-    tileMinimumWidth = (std::max)(tileMinimumWidth,
-                                  tileTextWidth("平均 FPS", fpsValue, fpsDetail) + 24.0f);
-    tileMinimumWidth = (std::max)(tileMinimumWidth,
-                                  tileTextWidth("CPU 平均占用", cpuValue, cpuDetail) + 24.0f);
-    tileMinimumWidth = (std::max)(tileMinimumWidth,
-                                  tileTextWidth("GPU 平均占用", gpuValue, gpuDetail) + 24.0f);
-    tileMinimumWidth = (std::max)(tileMinimumWidth,
-                                  tileTextWidth("平均整机功耗", powerValue, powerDetail) + 24.0f);
-    const float tileStride =
-        tileMinimumWidth + ImGui::GetStyle().CellPadding.x * 2.0f;
-    const int tileColumns = std::clamp(
-        static_cast<int>((tileAreaWidth + ImGui::GetStyle().CellPadding.x * 2.0f) /
-                         tileStride),
-        1, 5);
-    if (ImGui::BeginTable("##game_report_tiles", tileColumns,
-                          ImGuiTableFlags_SizingStretchSame)) {
-        ImGui::TableNextColumn();
-        DrawSummaryTile("##report_fps", "平均 FPS",
-                        fpsValue, fpsDetail,
-                        SettingsUi::Accent(), fps, " FPS");
-        ImGui::TableNextColumn();
-        DrawSummaryTile("##report_cpu", "CPU 平均占用",
-                        cpuValue, cpuDetail,
-                        SettingsUi::Success(), cpuUsage, "%",
-                        &cpuTemperature, "CPU 温度", "°C");
-        ImGui::TableNextColumn();
-        DrawSummaryTile("##report_gpu", "GPU 平均占用",
-                        gpuValue, gpuDetail,
-                        SettingsUi::Violet(), gpuUsage, "%",
-                        &gpuTemperature, "GPU 温度", "°C");
-        ImGui::TableNextColumn();
-        DrawSummaryTile("##report_ram", "内存平均占用",
-                        ramValue, "",
-                        ImVec4(0.33f, 0.82f, 0.83f, 1.0f), ramUsage, "%");
-        ImGui::TableNextColumn();
-        DrawSummaryTile("##report_power", "平均整机功耗",
-                        powerValue, powerDetail,
-                        SettingsUi::Warning(), systemPower, " W");
+    SettingsUi::Subsection("性能汇总");
+    if (ImGui::BeginTable("##game_report_tiles", 5,
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp |
+                          ImGuiTableFlags_ScrollX,
+                          ImVec2(0.0f, ImGui::GetTextLineHeightWithSpacing() * 12.0f +
+                              ImGui::GetStyle().CellPadding.y * 16.0f +
+                              ImGui::GetStyle().ScrollbarSize),
+                          (std::max)(ImGui::GetContentRegionAvail().x,
+                              ImGui::GetFontSize() * 44.0f))) {
+        ImGui::TableSetupColumn("指标", ImGuiTableColumnFlags_WidthStretch, 2.1f);
+        ImGui::TableSetupColumn("平均", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("最低", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("最高", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("有效样本", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableHeadersRow();
+        const auto metricRow = [](const char* label, const MetricStatistics& stats,
+                                  const std::string& value, const std::string& detail,
+                                  const char* suffix, const ImVec4& color,
+                                  const ImVec4& detailColor = SettingsUi::MutedColor()) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(label);
+            if (!detail.empty())
+                ImGui::TextColored(detailColor, "%s", detail.c_str());
+            ImGui::TableNextColumn();
+            ImGui::TextColored(color, "%s", value.c_str());
+            ImGui::TableNextColumn();
+            ImGui::Text("%s%s", NumberOrNa(stats.validSamples > 0, stats.minimum, 1).c_str(), stats.validSamples ? suffix : "");
+            ImGui::TableNextColumn();
+            ImGui::Text("%s%s", NumberOrNa(stats.validSamples > 0, stats.maximum, 1).c_str(), stats.validSamples ? suffix : "");
+            ImGui::TableNextColumn();
+            ImGui::Text("%zu", stats.validSamples);
+        };
+        metricRow("FPS", fps, fpsValue, fpsDetail, "", SettingsUi::FrameTone(fps.average),
+                  SettingsUi::FrameTone(report->hasOnePercentLowFps ? report->onePercentLowFps : 0.0));
+        metricRow("CPU", cpuUsage, cpuValue, cpuDetail, "%", SettingsUi::Success());
+        metricRow("CPU 温度", cpuTemperature, FormatMetricAverage(cpuTemperature, "°C", 1),
+                  "", "°C", SettingsUi::Success());
+        metricRow("GPU", gpuUsage, gpuValue, gpuDetail, "%", SettingsUi::Violet());
+        metricRow("GPU 温度", gpuTemperature, FormatMetricAverage(gpuTemperature, "°C", 1),
+                  "", "°C", SettingsUi::Violet());
+        metricRow("内存占用", ramUsage, ramValue, "", "%", SettingsUi::Accent());
+        metricRow("整机功耗", systemPower, powerValue, powerDetail, " W", SettingsUi::Warning());
         ImGui::EndTable();
     }
 
@@ -4396,7 +5216,7 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
                                "报告生成时的设备快照")) {
         if (ImGui::BeginTable("##game_report_hardware_table", 2,
                               ImGuiTableFlags_BordersInnerH |
-                              ImGuiTableFlags_SizingStretchProp)) {
+                              ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
             auto row = [](const char* label, const std::string& value) {
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
@@ -4419,6 +5239,7 @@ bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
 
 bool GameSessionReportFeature::ConsumeOpenRequest()
 {
+    impl_->ProcessSaveRequest();
     const bool requested = impl_->openRequested.exchange(false, std::memory_order_acq_rel);
 #if defined(FPSOVERLAY_UI_QA)
     static bool qaPreviewPending = [] {
@@ -4463,6 +5284,7 @@ void GameSessionReportFeature::Shutdown()
     if (!impl_ || impl_->shutdown)
         return;
     impl_->shutdown = true;
+    impl_->ProcessSaveRequest();
     if (impl_->activeSession) {
         const ULONGLONG now = GetTickCount64();
         impl_->FinalizeActive(now, CurrentLocalTime(), false);

@@ -10,7 +10,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Verify vendored dependencies
+        shell: powershell
+        run: tools/verify-dependencies.ps1
 
       - name: Build Release
         shell: cmd
@@ -19,3 +23,11 @@ jobs:
       - name: Build UI QA
         shell: cmd
         run: build-ui-qa.bat
+
+      - name: Run Headless QA
+        shell: cmd
+        run: run-headless-qa.bat
+
+      - name: Run MSVC static analysis
+        shell: cmd
+        run: build-analyze.bat

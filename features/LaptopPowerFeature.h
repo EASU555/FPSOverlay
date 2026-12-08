@@ -23,6 +23,9 @@ public:
     void SaveSettings(FeatureSettings& settings) const;
     bool ToggleQuickOption(LaptopPowerQuickOption option);
     bool IsComparisonRecording() const { return comparisonRecording_; }
+#if defined(FPSOVERLAY_UI_QA)
+    static bool RunHeadlessSelfTests();
+#endif
 
     void Init() override;
     void Update(FeatureContext& context) override;

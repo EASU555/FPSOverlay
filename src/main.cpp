@@ -51,6 +51,7 @@
 #include <vector>
 #include <array>
 #include <map>
+#include <memory>
 #include <new>
 #include <algorithm>
 #include <utility>
@@ -76,8 +77,16 @@
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
 #include "../features/FeatureRegistry.h"
+#include "../features/BrimDeckLauncher.h"
+#include "../features/BrimDeckTelemetry.h"
+#include "../features/GameSessionReportFeature.h"
+#include "../features/LaptopPowerFeature.h"
 #include "../features/SettingsUi.h"
 #include "../features/VideoFullscreenDetector.h"
+#include "HeadlessQa.h"
+#include "MonotonicClock.h"
+#include "telemetry/FrameTelemetryCoordinator.h"
+#include "Win32Support.h"
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Constants & safety defines
@@ -99,6 +108,7 @@
 #define IDM_POWER_ALLOW_ESTIMATE 1013
 #define IDM_RESCAN_SENSORS 1014
 #define IDM_COPY_DIAGNOSTIC_SUMMARY 1015
+#define IDM_RESTORE_OVERLAY 1016
 
 #include "version.h"
 
@@ -207,6 +217,7 @@ struct OverlayConfig {
     bool startWithWindows = false; // launch elevated through Task Scheduler at logon
     int  position = POS_TOP_LEFT; // POS_* constants
     int  opacity  = 85;       // 30..100 % overlay background (all layouts)
+    int  overlayColorScheme = SettingsUi::DefaultOverlayScheme;
     int  toggleKey = VK_INSERT;
     int  exitKey   = VK_END;
     int  layoutSwitchKey = VK_F9;
@@ -233,6 +244,7 @@ struct OverlayConfig {
     bool monitorSnap = true;       // Snap dragged overlay near work-area edges
     bool desktopOnlyMode = false;  // Hide temporarily while a foreground app fills its monitor
     bool videoFullscreenDetectionEnabled = false; // Hide video fullscreen, keep ordinary fullscreen visible
+    int frameDataSourceMode = 0; // 0=Legacy ETW, 1=PresentMon experimental, 2=shadow comparison
     char gameRecognitionExcludedApps[GAME_EXCLUSION_LIST_MAX] = "LosslessScaling.exe";
 };
 
@@ -401,10 +413,14 @@ static std::mutex g_configIoMutex;
 static thread_local const wchar_t* g_iniWritePath = nullptr;
 static thread_local bool g_iniWriteSucceeded = true;
 static bool g_ConfigDirty = false;
+static bool g_ConfigSaveFailed = false;
 static ULONGLONG g_ConfigDirtyTick = 0;
 static FeatureRegistry g_FeatureRegistry;
 static FeatureContext  g_FeatureContext;
 static VideoFullscreenDetector g_videoFullscreenDetector;
+static fpsoverlay::telemetry::FrameTelemetryCoordinator g_frameTelemetry;
+static std::shared_ptr<const fpsoverlay::telemetry::TelemetrySnapshot>
+    g_currentTelemetrySnapshot;
 static std::atomic<bool> g_trayShowSystemPower{true};
 static std::atomic<bool> g_trayShowKnownPower{true};
 static std::atomic<bool> g_trayShowBatteryPower{true};
@@ -891,8 +907,9 @@ static void LoadConfig(OverlayConfig& cfg)
         } else {
             // Previous versions created the task without a visible switch.
             // Preserve that state during migration when the old path marker exists.
-            char legacyTaskPath[kExtendedPathCapacity] = {};
-            ReadIniStr("App", "AutoLaunchTaskPath", legacyTaskPath, sizeof(legacyTaskPath));
+            std::vector<char> legacyTaskPath(kExtendedPathCapacity, '\0');
+            ReadIniStr("App", "AutoLaunchTaskPath", legacyTaskPath.data(),
+                       legacyTaskPath.size());
             cfg.startWithWindows = legacyTaskPath[0] != '\0';
         }
     }
@@ -910,6 +927,8 @@ static void LoadConfig(OverlayConfig& cfg)
         cfg.position = pos;
     }
     cfg.opacity       = ReadIniInt("Layout", "opacity", 85);
+    cfg.overlayColorScheme = SettingsUi::NormalizeOverlayScheme(
+        ReadIniInt("Layout", "overlayColorScheme", SettingsUi::DefaultOverlayScheme));
     cfg.customX       = ReadIniFloat("Layout", "customX", -1.0f);
     cfg.customY       = ReadIniFloat("Layout", "customY", -1.0f);
     {
@@ -924,6 +943,14 @@ static void LoadConfig(OverlayConfig& cfg)
     cfg.desktopOnlyMode  = ReadIniInt("Layout", "desktopOnlyMode", 0) != 0;
     cfg.videoFullscreenDetectionEnabled =
         ReadIniInt("Layout", "videoFullscreenDetection", 0) != 0;
+    int frameSourceMode =
+        ReadIniInt("Telemetry", "telemetry.frame_source_mode", -1);
+    if (frameSourceMode < 0) {
+        frameSourceMode =
+            ReadIniInt("Telemetry", "telemetry.presentmon_shadow_enabled", 0) != 0
+                ? 2 : 0;
+    }
+    cfg.frameDataSourceMode = std::clamp(frameSourceMode, 0, 2);
     if (ReadIniInt("Recognition", "excludedAppsConfigured", 0) != 0) {
         ReadIniStr("Recognition", "excludedApps",
                    cfg.gameRecognitionExcludedApps,
@@ -1128,6 +1155,8 @@ static bool SaveConfig(const OverlayConfig& cfg)
     WriteIniInt("Layout", "position", cfg.position);
     WriteIniInt("Layout", "positionVer", 2);
     WriteIniInt("Layout", "opacity", cfg.opacity);
+    WriteIniInt("Layout", "overlayColorScheme",
+                SettingsUi::NormalizeOverlayScheme(cfg.overlayColorScheme));
     WriteIniFloat("Layout", "customX", cfg.customX);
     WriteIniFloat("Layout", "customY", cfg.customY);
     WriteIniInt("Layout", "overlayScale", cfg.overlayScale);
@@ -1137,6 +1166,11 @@ static bool SaveConfig(const OverlayConfig& cfg)
     WriteIniInt("Layout", "desktopOnlyMode", cfg.desktopOnlyMode ? 1 : 0);
     WriteIniInt("Layout", "videoFullscreenDetection",
                 cfg.videoFullscreenDetectionEnabled ? 1 : 0);
+
+    WriteIniInt("Telemetry", "telemetry.frame_source_mode",
+                std::clamp(cfg.frameDataSourceMode, 0, 2));
+    WriteIniInt("Telemetry", "telemetry.presentmon_shadow_enabled",
+                cfg.frameDataSourceMode == 2 ? 1 : 0);
 
     WriteIniInt("Recognition", "excludedAppsConfigured", 1);
     WriteIniStr("Recognition", "excludedApps", cfg.gameRecognitionExcludedApps);
@@ -1222,6 +1256,7 @@ static bool SaveConfig(const OverlayConfig& cfg)
                     : "profile_write_failed");
         g_ConfigDirty = true;
         g_ConfigDirtyTick = GetTickCount64();
+        g_ConfigSaveFailed = true;
         return false;
     }
     if (!MoveFileExW(tempConfigPath.c_str(), finalConfigPath.c_str(),
@@ -1231,8 +1266,10 @@ static bool SaveConfig(const OverlayConfig& cfg)
         LogLine("Atomic config save failed: err=%lu", (unsigned long)error);
         g_ConfigDirty = true;
         g_ConfigDirtyTick = GetTickCount64();
+        g_ConfigSaveFailed = true;
         return false;
     }
+    g_ConfigSaveFailed = false;
     return true;
 }
 
@@ -1287,6 +1324,15 @@ static ULONGLONG     g_PowerRecoveryStatusTick = 0;
 static bool          g_D3DRecoveryPending = false;
 static ULONGLONG     g_D3DRecoveryRetryTick = 0;
 static HRESULT       g_LastD3DError = S_OK;
+static HRESULT       g_LastOverlayPresentResult = S_OK;
+static ULONGLONG     g_LastOverlaySuccessfulPresentTick = 0;
+static DWORD         g_mainThreadId = 0;
+static ULONGLONG     g_OverlayOccludedSince = 0;
+static bool          g_OverlayOcclusionRecoveryAttempted = false;
+static ULONGLONG     g_OverlayDisplayRefreshTick = 0;
+static ULONGLONG     g_LastOverlayDisplayRefreshTick = 0;
+static const char*   g_OverlayDisplayRefreshReason = nullptr;
+static bool          g_OverlayRestoreRequested = false;
 static bool          g_ImGuiWin32Initialized = false;
 static bool          g_ImGuiDx11Initialized = false;
 static UINT          g_TaskbarCreatedMessage = 0;
@@ -1404,31 +1450,10 @@ static TRACEHANDLE      g_etwSession = 0;
 static TRACEHANDLE      g_etwTrace   = 0;
 static std::thread      g_etwThread;
 static std::atomic<bool>  g_etwRunning{false};
-static std::atomic<float> g_gameFps{0.0f};
-static std::atomic<ULONGLONG> g_gameFpsSampleTick{0};
-static std::atomic<float> g_frameTimeOnePercentLowFps{0.0f};
-static std::atomic<unsigned long long> g_frameTimeSampleCount{0};
-static std::atomic<DWORD> g_frameTimeStatsProcessId{0};
-static std::atomic<unsigned long long> g_frameTimeResetGeneration{0};
-static constexpr double kFrameTimeBinWidthMs = 0.5;
-static constexpr size_t kFrameTimeBinCount = 2001;
-struct EtwFrameTimeStats {
-    double lastTimestamp = 0.0;
-    std::array<unsigned int, kFrameTimeBinCount> counts = {};
-    std::array<double, kFrameTimeBinCount> sumsMs = {};
-    unsigned long long totalSamples = 0;
-};
-struct PublishedFrameTimeHistogram {
-    DWORD processId = 0;
-    unsigned long long segment = 0;
-    unsigned long long totalSamples = 0;
-    unsigned int source = 0;
-    std::array<unsigned int, kFrameTimeBinCount> counts = {};
-    std::array<double, kFrameTimeBinCount> sumsMs = {};
-};
-static std::mutex g_frameTimeHistogramMutex;
-static PublishedFrameTimeHistogram g_frameTimeHistogram;
-static std::atomic<unsigned long long> g_frameTimeHistogramSequence{0};
+static std::atomic<bool>  g_etwStopRequested{false};
+static std::atomic<bool>  g_etwConsumerExited{false};
+static std::atomic<ULONG> g_etwConsumerExitCode{ERROR_SUCCESS};
+static std::atomic<ULONGLONG> g_etwLastEventTick{0};
 static std::atomic<float> g_autoGameFps{0.0f};
 static std::atomic<ULONGLONG> g_autoGameFpsSampleTick{0};
 static std::atomic<DWORD> g_targetPid{0};
@@ -1438,15 +1463,30 @@ static bool               g_etwAvailable = false;
 static bool               g_isAdmin = false;      // running as administrator?
 static double              g_qpcFreq     = 1.0;
 static char               g_targetProcessName[768] = "";  // UTF-8: tracked process (exe + description)
+static bool               g_etwRecoveryPending = false;
+static ULONGLONG          g_etwRecoveryReadyTick = 0;
+static ULONGLONG          g_etwLastRecoveryTick = 0;
+static ULONGLONG          g_etwLastHealthCheckTick = 0;
+static char               g_etwRecoveryReason[160] = "";
+
+static constexpr ULONGLONG kEtwHealthCheckIntervalMs = 5000;
+static constexpr ULONGLONG kEtwResumeRecoveryDelayMs = 3000;
+static constexpr ULONGLONG kEtwRecoveryCooldownMs = 10000;
+static constexpr ULONGLONG kEtwFailedStartRetryMs = 15000;
+
+static bool StartEtwSession();
+static void StopEtwSession();
 
 static float GetFreshGameFps(ULONGLONG maxAgeMs = 2500)
 {
-    const ULONGLONG sampleTick =
-        g_gameFpsSampleTick.load(std::memory_order_acquire);
-    if (sampleTick == 0 || GetTickCount64() - sampleTick > maxAgeMs)
-        return 0.0f;
-    const float fps = g_gameFps.load(std::memory_order_relaxed);
-    return std::isfinite(fps) && fps > 0.0f ? fps : 0.0f;
+    return g_frameTelemetry.ReadFreshOfficialFps(maxAgeMs);
+}
+
+static const char* FrameSourceDisplayName(
+    fpsoverlay::telemetry::FrameSource source) noexcept
+{
+    return source == fpsoverlay::telemetry::FrameSource::PresentMon
+        ? "PresentMon 实验" : "Legacy ETW";
 }
 
 static bool GetFreshAutoGameCandidate(DWORD* processId, float* fps,
@@ -1475,30 +1515,13 @@ static bool GetFreshAutoGameCandidate(DWORD* processId, float* fps,
     return true;
 }
 
-static void PublishFrameTimeHistogram(
-    DWORD processId, unsigned long long segment,
-    unsigned int source, const EtwFrameTimeStats& stats)
-{
-    {
-        std::lock_guard<std::mutex> lock(g_frameTimeHistogramMutex);
-        g_frameTimeHistogram.processId = processId;
-        g_frameTimeHistogram.segment = segment;
-        g_frameTimeHistogram.totalSamples = stats.totalSamples;
-        g_frameTimeHistogram.source = source;
-        g_frameTimeHistogram.counts = stats.counts;
-        g_frameTimeHistogram.sumsMs = stats.sumsMs;
-    }
-    g_frameTimeHistogramSequence.fetch_add(1, std::memory_order_release);
-}
-
 static void ResetGameFpsForTargetChange()
 {
-    g_gameFps.store(0.0f, std::memory_order_relaxed);
-    g_gameFpsSampleTick.store(0, std::memory_order_release);
-    g_frameTimeOnePercentLowFps.store(0.0f, std::memory_order_relaxed);
-    g_frameTimeSampleCount.store(0, std::memory_order_relaxed);
-    g_frameTimeStatsProcessId.store(0, std::memory_order_release);
-    g_frameTimeResetGeneration.fetch_add(1, std::memory_order_release);
+    fpsoverlay::telemetry::FrameTarget target;
+    target.processId = g_targetPid.load(std::memory_order_relaxed);
+    target.processName = g_targetProcessName;
+    g_frameTelemetry.SetTarget(target);
+    g_frameTelemetry.ResetLegacyForCurrentTarget();
 }
 
 // ── CPU temperature (WMI) ──
@@ -1507,6 +1530,7 @@ static bool  g_cpuTempAvailable = false;
 
 // ── LibreHardwareMonitor (LHWM) state ──
 static std::atomic<bool> g_lhwmAvailable{false};
+static std::atomic<bool> g_lhwmEverInitializedSuccessfully{false};
 static std::string g_lhwmCpuTempPath;      // e.g., "/amdcpu/0/temperature/3"
 static std::string g_lhwmGpuTempPath;      // e.g., "/gpu-nvidia/0/temperature/0"
 static std::string g_lhwmGpuLoadPath;      // e.g., "/gpu-nvidia/0/load/0"
@@ -1543,6 +1567,8 @@ static std::atomic<float> g_comparisonCpuFanRpm{0.0f};
 static std::atomic<float> g_comparisonGpuFanRpm{0.0f};
 static std::atomic<unsigned long long> g_comparisonPowerSampleTick{0};
 static std::atomic<unsigned long long> g_comparisonPowerSampleSequence{0};
+static unsigned long long g_comparisonPowerSampleGeneration = 0; // g_lhwmCallMutex
+static std::atomic<ULONGLONG> g_comparisonPowerPollStartTick{0};
 static float g_cpuPower = 0.0f;            // CPU power draw in Watts
 static float g_cpuMemoryPower = 0.0f;
 static float g_cpuPlatformPower = 0.0f;
@@ -1580,6 +1606,9 @@ static std::vector<PowerSensorCandidate> g_powerSensorCandidates;
 
 struct LhwmStatsSnapshot {
     bool valid = false;
+    unsigned long long generation = 0;
+    bool cpuTemperatureExpected = false;
+    bool gpuTemperatureExpected = false;
     float lhwmCpuTemp = 0.0f;
     float gpuTemp = 0.0f;
     float gpuUsage = 0.0f;
@@ -1612,6 +1641,7 @@ static LhwmStatsSnapshot g_asyncLhwmStatsSnapshot;
 static std::atomic<bool> g_asyncLhwmPollInFlight{false};
 static std::atomic<unsigned long long> g_asyncLhwmStatsSequence{0};
 static std::atomic<unsigned long long> g_asyncLhwmStatsSampleTick{0};
+static std::atomic<ULONGLONG> g_asyncLhwmPollStartTick{0};
 
 // LibreHardwareMonitor ultimately calls vendor libraries such as NVIDIA NVML.
 // They must not be entered concurrently, or while a GPU is transitioning through
@@ -1623,6 +1653,14 @@ static std::atomic<ULONGLONG> g_lhwmResumeReadyTick{0};
 static std::atomic<bool> g_lhwmNativeFaulted{false};
 static std::atomic<DWORD> g_lhwmNativeFaultCode{0};
 static std::atomic<bool> g_lhwmRescanRequested{false};
+static std::atomic<bool> g_lhwmDeviceRecoveryPending{false};
+static std::atomic<ULONGLONG> g_lhwmInvalidCoreSensorsSinceTick{0};
+static std::atomic<ULONGLONG> g_lhwmLastAutomaticRescanTick{0};
+static std::atomic<bool> g_lhwmProcessRestartRequested{false};
+static std::atomic<unsigned long long> g_lhwmGeneration{1};
+static bool g_lhwmHasHealthySnapshot = false; // main thread
+static bool g_lhwmRecoveryRestartAttempted = false; // inherited by replacement
+static bool g_lhwmFaultHandled = false; // main thread
 static std::thread g_lhwmInitThread;
 static std::thread g_asyncLhwmPollThread;
 static std::thread g_comparisonPowerPollThread;
@@ -1637,6 +1675,49 @@ static std::function<void()> g_comparisonPowerWorkerJob;
 static bool g_comparisonPowerWorkerJobPending = false;
 static bool g_comparisonPowerWorkerStop = false;
 static constexpr ULONGLONG kLhwmResumeCooldownMs = 15000;
+static constexpr ULONGLONG kLhwmDeviceRecoveryDelayMs = 10000;
+static constexpr ULONGLONG kLhwmInvalidSensorRescanMs = 15000;
+static constexpr ULONGLONG kLhwmAutomaticRescanCooldownMs = 60000;
+static constexpr ULONGLONG kLhwmPollHangTimeoutMs = 30000;
+
+enum class LhwmRecoveryAction {
+    None,
+    Rescan,
+    RestartProcess,
+};
+
+static LhwmRecoveryAction DecideLhwmRecoveryAction(
+    ULONGLONG now,
+    bool pollInFlight,
+    ULONGLONG pollStartTick,
+    bool deviceRecoveryPending,
+    ULONGLONG deviceRecoveryReadyTick,
+    ULONGLONG invalidCoreSensorsSinceTick,
+    ULONGLONG lastAutomaticRescanTick)
+{
+    if (pollInFlight && pollStartTick != 0 && now >= pollStartTick &&
+        now - pollStartTick >= kLhwmPollHangTimeoutMs) {
+        return LhwmRecoveryAction::RestartProcess;
+    }
+    if (pollInFlight)
+        return LhwmRecoveryAction::None;
+
+    if (deviceRecoveryPending && deviceRecoveryReadyTick != 0 &&
+        now >= deviceRecoveryReadyTick) {
+        return LhwmRecoveryAction::Rescan;
+    }
+
+    const bool rescanCooldownElapsed =
+        lastAutomaticRescanTick == 0 || now < lastAutomaticRescanTick ||
+        now - lastAutomaticRescanTick >= kLhwmAutomaticRescanCooldownMs;
+    if (invalidCoreSensorsSinceTick != 0 &&
+        now >= invalidCoreSensorsSinceTick &&
+        now - invalidCoreSensorsSinceTick >= kLhwmInvalidSensorRescanMs &&
+        rescanCooldownElapsed) {
+        return LhwmRecoveryAction::Rescan;
+    }
+    return LhwmRecoveryAction::None;
+}
 
 // CPU / GPU core clock options and live values (MHz) + sparkline history
 static std::vector<std::pair<std::string, std::string>> g_cpuClockOpts;
@@ -1835,6 +1916,7 @@ static void QuarantineLhwmAfterNativeFault(DWORD code, const char* operation)
     g_lhwmAvailable.store(false, std::memory_order_release);
     g_lhwmReadsPaused.store(true, std::memory_order_release);
     if (firstFault) {
+        g_lhwmGeneration.fetch_add(1, std::memory_order_acq_rel);
         LogLine("LibreHardwareMonitor native fault quarantined: operation=%s code=0x%08lX",
                 operation ? operation : "unknown", (unsigned long)code);
     }
@@ -1847,6 +1929,17 @@ static bool LhwmReadsAllowed()
         return false;
     const ULONGLONG readyTick = g_lhwmResumeReadyTick.load(std::memory_order_acquire);
     return readyTick == 0 || GetTickCount64() >= readyTick;
+}
+
+static bool IsCurrentLhwmSample(unsigned long long generation)
+{
+    return generation == g_lhwmGeneration.load(std::memory_order_acquire) &&
+        g_lhwmAvailable.load(std::memory_order_acquire) && LhwmReadsAllowed();
+}
+
+static bool ShouldRestartFaultedLhwm(bool previouslyHealthy, bool attempted)
+{
+    return previouslyHealthy && !attempted;
 }
 
 static float ReadLhwmSensorValue(const std::string& path)
@@ -1879,6 +1972,7 @@ static float ReadLhwmSensorValue(const std::string& path)
 static void PauseLhwmReadsForSuspend()
 {
     g_lhwmReadsPaused.store(true, std::memory_order_release);
+    g_lhwmGeneration.fetch_add(1, std::memory_order_acq_rel);
     const bool idle = g_lhwmCallMutex.try_lock();
     if (idle)
         g_lhwmCallMutex.unlock();
@@ -1922,6 +2016,7 @@ static void UpdatePowerRecoveryStatus()
 
 static void DelayLhwmReadsAfterResume()
 {
+    g_lhwmGeneration.fetch_add(1, std::memory_order_acq_rel);
     SetPowerRecoveryStatus(PowerRecoveryStatus::Recovering,
                            "Windows power resume");
     if (g_lhwmNativeFaulted.load(std::memory_order_acquire)) {
@@ -1936,11 +2031,38 @@ static void DelayLhwmReadsAfterResume()
             kLhwmResumeCooldownMs);
 }
 
+static void ScheduleLhwmRecoveryAfterDisplayChange()
+{
+    const ULONGLONG now = GetTickCount64();
+    const bool firstRequest =
+        !g_lhwmDeviceRecoveryPending.exchange(true, std::memory_order_acq_rel);
+    g_lhwmReadsPaused.store(true, std::memory_order_release);
+    g_lhwmGeneration.fetch_add(1, std::memory_order_acq_rel);
+    g_lhwmResumeReadyTick.store(now + kLhwmDeviceRecoveryDelayMs,
+                                std::memory_order_release);
+    SetPowerRecoveryStatus(PowerRecoveryStatus::Recovering,
+                           "graphics driver/display topology changed");
+    if (firstRequest) {
+        LogLine("LibreHardwareMonitor recovery scheduled after display change: delay=%llu ms",
+                kLhwmDeviceRecoveryDelayMs);
+    }
+}
+
 static void ResumeLhwmReadsWhenReady()
 {
     const ULONGLONG readyTick = g_lhwmResumeReadyTick.load(std::memory_order_acquire);
     if (readyTick != 0 && GetTickCount64() >= readyTick) {
         g_lhwmResumeReadyTick.store(0, std::memory_order_release);
+        const bool deviceRecovery =
+            g_lhwmDeviceRecoveryPending.exchange(false, std::memory_order_acq_rel);
+        if (g_lhwmNativeFaulted.load(std::memory_order_acquire))
+            return; // A rescan cannot repair a faulted vendor library instance.
+        if (deviceRecovery) {
+            g_lhwmRescanRequested.store(true, std::memory_order_release);
+            g_lhwmLastAutomaticRescanTick.store(GetTickCount64(),
+                                                std::memory_order_release);
+        }
+        g_lhwmReadsPaused.store(false, std::memory_order_release);
         LogLine("LibreHardwareMonitor polling resumed after power recovery");
     }
 }
@@ -2581,12 +2703,12 @@ static void ReconcileAutoLaunchTask()
 {
     bool success = true;
     if (g_Config.startWithWindows) {
-        char previous[kExtendedPathCapacity] = {};
+        std::vector<char> previous(kExtendedPathCapacity, '\0');
         InitConfigPath();
         const std::string current = WideToUtf8PathText(g_executablePathWide);
-        ReadIniStr("App", "AutoLaunchTaskPath", previous, sizeof(previous));
+        ReadIniStr("App", "AutoLaunchTaskPath", previous.data(), previous.size());
         if (!IsAutoLaunchTaskEnabled() || !IsAutoLaunchTaskCurrentExecutable() ||
-            strcmp(previous, current.c_str()) != 0)
+            strcmp(previous.data(), current.c_str()) != 0)
             success = SetAutoLaunchTaskEnabled(true);
     } else if (QueryAutoLaunchTask(nullptr)) {
         success = SetAutoLaunchTaskEnabled(false);
@@ -2608,38 +2730,42 @@ static void ReconcileAutoLaunchTask()
 // ═══════════════════════════════════════════════════════════════════════════
 static void QueryCpuName()
 {
-    HKEY hKey;
+    HKEY rawKey = nullptr;
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
             "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
-            0, KEY_READ, &hKey) == ERROR_SUCCESS)
-    {
-        DWORD sz = sizeof(g_cpuName);
-        RegQueryValueExA(hKey, "ProcessorNameString", nullptr, nullptr,
-                         reinterpret_cast<LPBYTE>(g_cpuName), &sz);
-        RegCloseKey(hKey);
-
-        // trim leading spaces
-        char* p = g_cpuName;
-        while (*p == ' ') p++;
-        if (p != g_cpuName) memmove(g_cpuName, p, strlen(p) + 1);
+            0, KEY_READ, &rawKey) != ERROR_SUCCESS) {
+        return;
     }
+    fpsoverlay::win32::UniqueHKey key(rawKey);
+
+    char queriedName[sizeof(g_cpuName)] = {};
+    if (!fpsoverlay::win32::QueryRegistryStringA(
+            key.get(), "ProcessorNameString", queriedName,
+            static_cast<DWORD>(sizeof(queriedName)))) {
+        return;
+    }
+
+    const char* first = queriedName;
+    while (*first == ' ')
+        ++first;
+    snprintf(g_cpuName, sizeof(g_cpuName), "%s", first);
 }
 
 static float QueryCpuClockMHzFallback()
 {
-    HKEY hKey = nullptr;
+    HKEY rawKey = nullptr;
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
             "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
-            0, KEY_READ, &hKey) != ERROR_SUCCESS)
+            0, KEY_READ, &rawKey) != ERROR_SUCCESS)
         return 0.0f;
+    fpsoverlay::win32::UniqueHKey key(rawKey);
 
     DWORD mhz = 0;
     DWORD sz = sizeof(mhz);
     DWORD type = 0;
-    const bool ok = (RegQueryValueExA(hKey, "~MHz", nullptr, &type,
+    const bool ok = (RegQueryValueExA(key.get(), "~MHz", nullptr, &type,
                          reinterpret_cast<LPBYTE>(&mhz), &sz) == ERROR_SUCCESS &&
-                     (type == REG_DWORD || type == REG_DWORD_LITTLE_ENDIAN));
-    RegCloseKey(hKey);
+                     type == REG_DWORD && sz == sizeof(mhz));
     return ok && mhz > 0 ? (float)mhz : 0.0f;
 }
 
@@ -3555,6 +3681,7 @@ static void UpdateDesktopVisibilityDecision(
 static IWbemLocator*   g_pWbemLocator  = nullptr;
 static IWbemServices*  g_pWbemServices = nullptr;
 static bool            g_wmiInitialized = false;
+static fpsoverlay::win32::ScopedComApartment g_wmiComApartment;
 static std::thread     g_wmiCpuWorkerThread;
 static std::mutex      g_wmiCpuWorkerMutex;
 static std::condition_variable g_wmiCpuWorkerCv;
@@ -3718,41 +3845,66 @@ static bool DecodeAsusFanRpm(DWORD rawStatus, float* rpmOut)
 
 static bool InitWMI()
 {
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return false;
-    
-    hr = CoInitializeSecurity(nullptr, -1, nullptr, nullptr,
-                              RPC_C_AUTHN_LEVEL_DEFAULT,
-                              RPC_C_IMP_LEVEL_IMPERSONATE,
-                              nullptr, EOAC_NONE, nullptr);
-    // Ignore if already initialized
-    
-    hr = CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
-                          IID_IWbemLocator, reinterpret_cast<void**>(&g_pWbemLocator));
-    if (FAILED(hr)) return false;
+    if (g_wmiInitialized && g_pWbemServices)
+        return true;
+
+    const fpsoverlay::win32::HResultStatus apartment =
+        g_wmiComApartment.initialize(COINIT_MULTITHREADED);
+    if (!g_wmiComApartment.usable()) {
+        LogLine("WMI COM initialization failed: hr=0x%08lX",
+                static_cast<unsigned long>(apartment.value));
+        return false;
+    }
+
+    const fpsoverlay::win32::HResultStatus security =
+        fpsoverlay::win32::InitializeComSecurityForWmi();
+    if (!fpsoverlay::win32::IsAcceptedComSecurityResult(security.value)) {
+        LogLine("WMI COM security initialization failed: hr=0x%08lX",
+                static_cast<unsigned long>(security.value));
+        return false;
+    }
+
+    fpsoverlay::win32::ComPtr<IWbemLocator> locator;
+    HRESULT hr = CoCreateInstance(
+        CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+        IID_IWbemLocator, reinterpret_cast<void**>(locator.put()));
+    if (FAILED(hr) || !locator) {
+        LogLine("WMI locator creation failed: hr=0x%08lX",
+                static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    fpsoverlay::win32::ComPtr<IWbemServices> services;
     
     // Try OpenHardwareMonitor WMI namespace first (most reliable)
-    hr = g_pWbemLocator->ConnectServer(
+    hr = locator->ConnectServer(
         _bstr_t(L"ROOT\\OpenHardwareMonitor"), nullptr, nullptr, nullptr,
-        0, nullptr, nullptr, &g_pWbemServices);
+        0, nullptr, nullptr, services.put());
     
     if (FAILED(hr)) {
         // Try standard WMI namespace (works on some systems)
-        hr = g_pWbemLocator->ConnectServer(
+        hr = locator->ConnectServer(
             _bstr_t(L"ROOT\\WMI"), nullptr, nullptr, nullptr,
-            0, nullptr, nullptr, &g_pWbemServices);
+            0, nullptr, nullptr, services.put());
     }
     
-    if (FAILED(hr)) {
-        g_pWbemLocator->Release();
-        g_pWbemLocator = nullptr;
+    if (FAILED(hr) || !services) {
+        LogLine("WMI namespace connection failed: hr=0x%08lX",
+                static_cast<unsigned long>(hr));
         return false;
     }
     
-    hr = CoSetProxyBlanket(g_pWbemServices, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE,
+    hr = CoSetProxyBlanket(services.get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE,
                            nullptr, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
                            nullptr, EOAC_NONE);
+    if (FAILED(hr)) {
+        LogLine("WMI proxy security failed: hr=0x%08lX",
+                static_cast<unsigned long>(hr));
+        return false;
+    }
     
+    g_pWbemLocator = locator.release();
+    g_pWbemServices = services.release();
     g_wmiInitialized = true;
     return true;
 }
@@ -3762,53 +3914,69 @@ static bool InitAsusWMI()
     if (g_asusWmiInitialized && g_pAsusWmiServices)
         return true;
 
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE)
-        return false;
-
-    CoInitializeSecurity(nullptr, -1, nullptr, nullptr,
-                         RPC_C_AUTHN_LEVEL_DEFAULT,
-                         RPC_C_IMP_LEVEL_IMPERSONATE,
-                         nullptr, EOAC_NONE, nullptr);
-
-    hr = CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
-                          IID_IWbemLocator, reinterpret_cast<void**>(&g_pAsusWmiLocator));
-    if (FAILED(hr))
-        return false;
-
-    hr = g_pAsusWmiLocator->ConnectServer(
-        _bstr_t(L"ROOT\\WMI"), nullptr, nullptr, nullptr,
-        WBEM_FLAG_CONNECT_USE_MAX_WAIT, nullptr, nullptr, &g_pAsusWmiServices);
-    if (FAILED(hr)) {
-        g_pAsusWmiLocator->Release();
-        g_pAsusWmiLocator = nullptr;
+    const fpsoverlay::win32::HResultStatus security =
+        fpsoverlay::win32::InitializeComSecurityForWmi();
+    if (!fpsoverlay::win32::IsAcceptedComSecurityResult(security.value)) {
+        LogLine("ASUS WMI COM security initialization failed: hr=0x%08lX",
+                static_cast<unsigned long>(security.value));
         return false;
     }
 
-    hr = CoSetProxyBlanket(g_pAsusWmiServices, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE,
+    fpsoverlay::win32::ComPtr<IWbemLocator> locator;
+    HRESULT hr = CoCreateInstance(
+        CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+        IID_IWbemLocator, reinterpret_cast<void**>(locator.put()));
+    if (FAILED(hr) || !locator) {
+        LogLine("ASUS WMI locator creation failed: hr=0x%08lX",
+                static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    fpsoverlay::win32::ComPtr<IWbemServices> services;
+    hr = locator->ConnectServer(
+        _bstr_t(L"ROOT\\WMI"), nullptr, nullptr, nullptr,
+        WBEM_FLAG_CONNECT_USE_MAX_WAIT, nullptr, nullptr, services.put());
+    if (FAILED(hr) || !services) {
+        LogLine("ASUS WMI namespace connection failed: hr=0x%08lX",
+                static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    hr = CoSetProxyBlanket(services.get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE,
                            nullptr, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
                            nullptr, EOAC_NONE);
     if (FAILED(hr)) {
-        g_pAsusWmiServices->Release();
-        g_pAsusWmiServices = nullptr;
-        g_pAsusWmiLocator->Release();
-        g_pAsusWmiLocator = nullptr;
+        LogLine("ASUS WMI proxy security failed: hr=0x%08lX",
+                static_cast<unsigned long>(hr));
         return false;
     }
 
+    g_pAsusWmiLocator = locator.release();
+    g_pAsusWmiServices = services.release();
     g_asusWmiInitialized = true;
     return true;
 }
 
 static bool QueryAsusWmiDeviceStatus(DWORD deviceId, DWORD* statusOut)
 {
-    if (GetTickCount64() <
+    if (fpsoverlay::time::MonotonicNowMs() <
         g_asusWmiCooldownUntil.load(std::memory_order_acquire)) {
         return false;
     }
-    if (!statusOut || !InitAsusWMI())
+    if (!statusOut)
         return false;
     *statusOut = 0;
+
+    fpsoverlay::win32::ScopedComApartment queryApartment;
+    const fpsoverlay::win32::HResultStatus apartment =
+        queryApartment.initialize(COINIT_MULTITHREADED);
+    if (!queryApartment.usable()) {
+        LogLine("ASUS WMI query COM initialization failed: hr=0x%08lX",
+                static_cast<unsigned long>(apartment.value));
+        return false;
+    }
+    if (!InitAsusWMI())
+        return false;
 
     IEnumWbemClassObject* pEnum = nullptr;
     HRESULT hr = g_pAsusWmiServices->ExecQuery(
@@ -3860,18 +4028,23 @@ static bool QueryAsusWmiDeviceStatus(DWORD deviceId, DWORD* statusOut)
             WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, pInInst,
             nullptr, &callResult);
     }
+    fpsoverlay::win32::WmiObjectResult objectResult =
+        fpsoverlay::win32::WmiObjectResult::Failed;
     if (SUCCEEDED(hr) && callResult) {
         hr = callResult->GetResultObject(750, &pOut);
-        if (hr == WBEM_S_TIMEDOUT) {
+        objectResult = fpsoverlay::win32::ClassifyWmiObjectResult(
+            hr, pOut != nullptr);
+        if (objectResult == fpsoverlay::win32::WmiObjectResult::TimedOut) {
             g_asusWmiCooldownUntil.store(
-                GetTickCount64() + 30000, std::memory_order_release);
+                fpsoverlay::time::MonotonicNowMs() + 30000,
+                std::memory_order_release);
             LogLine("ASUS WMI DSTS timed out and entered cooldown: device=0x%08lX",
                     (unsigned long)deviceId);
         }
     }
 
     bool ok = false;
-    if (SUCCEEDED(hr) && pOut) {
+    if (objectResult == fpsoverlay::win32::WmiObjectResult::Ready) {
         VARIANT vtStatus;
         VariantInit(&vtStatus);
         hr = pOut->Get(L"device_status", 0, &vtStatus, nullptr, nullptr);
@@ -3997,6 +4170,7 @@ static void ShutdownWMI()
     if (g_pAsusWmiLocator)  { g_pAsusWmiLocator->Release();  g_pAsusWmiLocator  = nullptr; }
     g_wmiInitialized = false;
     g_asusWmiInitialized = false;
+    g_wmiComApartment.reset();
 }
 
 static float QueryCpuTemperature()
@@ -4055,7 +4229,8 @@ static float QueryCpuTemperature()
 
 static void WmiCpuWorkerMain()
 {
-    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    fpsoverlay::win32::ScopedComApartment apartment;
+    apartment.initialize(COINIT_MULTITHREADED);
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(g_wmiCpuWorkerMutex);
@@ -4067,7 +4242,8 @@ static void WmiCpuWorkerMain()
             g_wmiCpuPollRequested = false;
         }
 
-        const float temperatureC = QueryCpuTemperature();
+        const float temperatureC = apartment.usable()
+            ? QueryCpuTemperature() : 0.0f;
         const bool available =
             std::isfinite(temperatureC) && temperatureC > 0.0f && temperatureC < 150.0f;
         {
@@ -4077,8 +4253,6 @@ static void WmiCpuWorkerMain()
             g_wmiCpuResultReady = true;
         }
     }
-    if (SUCCEEDED(comResult))
-        CoUninitialize();
 }
 
 static void StartWmiCpuWorker()
@@ -4175,29 +4349,21 @@ static HKEY OpenPawnIOUninstallKeyRead()
 
 static bool RegQuerySzA(HKEY hKey, const char* valueName, char* buf, DWORD cap)
 {
-    if (!cap) return false;
-    DWORD sz = cap;
-    DWORD typ = 0;
-    if (RegQueryValueExA(hKey, valueName, nullptr, &typ,
-                         reinterpret_cast<LPBYTE>(buf), &sz) != ERROR_SUCCESS)
-        return false;
-    if (typ != REG_SZ && typ != REG_EXPAND_SZ)
-        return false;
-    buf[cap - 1] = '\0';
-    return buf[0] != '\0';
+    return fpsoverlay::win32::QueryRegistryStringA(
+        hKey, valueName, buf, cap);
 }
 
 // Check if PawnIO driver is installed via registry
 // LibreHardwareMonitor checks: SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO
 static bool IsPawnIOInstalled()
 {
-    HKEY hKey = OpenPawnIOUninstallKeyRead();
-    if (!hKey)
+    fpsoverlay::win32::UniqueHKey key(OpenPawnIOUninstallKeyRead());
+    if (!key)
         return false;
     char versionStr[64] = {0};
-    bool ok = RegQuerySzA(hKey, "DisplayVersion", versionStr, sizeof(versionStr));
-    RegCloseKey(hKey);
-    return ok;
+    return RegQuerySzA(
+        key.get(), "DisplayVersion", versionStr,
+        static_cast<DWORD>(sizeof(versionStr)));
 }
 
 static bool GetFileVersionQuad(const char* path, DWORD* verMS, DWORD* verLS)
@@ -4517,7 +4683,8 @@ static bool CimDateTimeStringToFileTimeUtc(const wchar_t* wsz, FILETIME* pft)
 
     ULARGE_INTEGER u;
     u.QuadPart = (unsigned long long)(tt + 11644473600LL) * 10000000ULL;
-    *pft = *(FILETIME*)&u;
+    pft->dwLowDateTime = u.LowPart;
+    pft->dwHighDateTime = u.HighPart;
     return true;
 }
 
@@ -5300,9 +5467,8 @@ static void SortClockOptions()
 static void WriteSensorDiagnostics(
     const std::map<std::string, std::vector<std::tuple<std::string, std::string, std::string>>>& sensors)
 {
-    wchar_t exePath[32768] = {};
-    const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath));
-    if (exeLength == 0 || exeLength >= ARRAYSIZE(exePath))
+    const std::wstring exePath = fpsoverlay::win32::GetModuleFilePath();
+    if (exePath.empty())
         return;
     const std::filesystem::path outputPath =
         std::filesystem::path(exePath).parent_path() / L"sensor-diagnostics.txt";
@@ -5767,9 +5933,10 @@ static bool InitLHWM()
             if (!LhwmReadsAllowed())
                 return false;
             mapLoaded = FillLhwmSensorMapGuarded(&sensors, &nativeException);
+            if (nativeException != 0)
+                QuarantineLhwmAfterNativeFault(nativeException, "GetHardwareSensorMap");
         }
         if (nativeException != 0) {
-            QuarantineLhwmAfterNativeFault(nativeException, "GetHardwareSensorMap");
             return false;
         }
         if (!mapLoaded)
@@ -6198,6 +6365,8 @@ static void LhwmBackgroundInitThread()
     }
     ok = ok && !g_lhwmNativeFaulted.load(std::memory_order_acquire);
     g_lhwmAvailable.store(ok, std::memory_order_release);
+    if (ok)
+        g_lhwmEverInitializedSuccessfully.store(true, std::memory_order_release);
     g_lhwmInitFinished.store(true, std::memory_order_release);
     std::string cpuTempPath;
     std::string cpuFanPath;
@@ -6221,6 +6390,7 @@ static void StartLhwmInitializationThread()
     if (g_lhwmInitThread.joinable())
         g_lhwmInitThread.join();
     g_lhwmAvailable.store(false, std::memory_order_release);
+    g_lhwmGeneration.fetch_add(1, std::memory_order_acq_rel);
     g_lhwmInitFinished.store(false, std::memory_order_release);
     try {
         g_lhwmInitThread = std::thread([]() {
@@ -6377,8 +6547,10 @@ static void AsyncLhwmWorkerMain()
                 job();
         } catch (...) {
         }
+        g_asyncLhwmPollStartTick.store(0, std::memory_order_release);
         g_asyncLhwmPollInFlight.store(false, std::memory_order_release);
     }
+    g_asyncLhwmPollStartTick.store(0, std::memory_order_release);
     g_asyncLhwmPollInFlight.store(false, std::memory_order_release);
 }
 
@@ -6402,8 +6574,10 @@ static void ComparisonPowerWorkerMain()
                 job();
         } catch (...) {
         }
+        g_comparisonPowerPollStartTick.store(0, std::memory_order_release);
         g_comparisonPowerPollInFlight.store(false, std::memory_order_release);
     }
+    g_comparisonPowerPollStartTick.store(0, std::memory_order_release);
     g_comparisonPowerPollInFlight.store(false, std::memory_order_release);
 }
 
@@ -6472,6 +6646,8 @@ static void ScheduleAsyncLHWMStatsPoll()
         g_asyncLhwmPollInFlight.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    g_asyncLhwmPollStartTick.store(GetTickCount64(), std::memory_order_release);
+    const auto generation = g_lhwmGeneration.load(std::memory_order_acquire);
 
     std::string cpuTempPath;
     std::string gpuTempPath;
@@ -6526,6 +6702,7 @@ static void ScheduleAsyncLHWMStatsPoll()
     }
 
     const bool queued = QueueAsyncLhwmWorkerJob([
+        generation,
         cpuTempPath,
         gpuTempPath,
         gpuLoadPath,
@@ -6555,6 +6732,9 @@ static void ScheduleAsyncLHWMStatsPoll()
     ]() {
         const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         LhwmStatsSnapshot snap;
+        snap.generation = generation;
+        snap.cpuTemperatureExpected = !cpuTempPath.empty();
+        snap.gpuTemperatureExpected = !gpuTempPath.empty();
         auto readSensor = [](const std::string& path) {
             if (path.empty())
                 return 0.0f;
@@ -6642,13 +6822,16 @@ static void ScheduleAsyncLHWMStatsPoll()
                 snap.systemFanRpm = asusFan;
             }
 
-            snap.valid = true;
             {
-                std::lock_guard<std::mutex> lock(g_asyncLhwmStatsMutex);
-                g_asyncLhwmStatsSnapshot = snap;
+                std::lock_guard<std::mutex> callLock(g_lhwmCallMutex);
+                if (IsCurrentLhwmSample(generation)) {
+                    snap.valid = true;
+                    std::lock_guard<std::mutex> lock(g_asyncLhwmStatsMutex);
+                    g_asyncLhwmStatsSnapshot = std::move(snap);
+                    g_asyncLhwmStatsSampleTick.store(GetTickCount64(), std::memory_order_release);
+                    g_asyncLhwmStatsSequence.fetch_add(1, std::memory_order_release);
+                }
             }
-            g_asyncLhwmStatsSampleTick.store(GetTickCount64(), std::memory_order_release);
-            g_asyncLhwmStatsSequence.fetch_add(1, std::memory_order_release);
         } catch (...) {
             // Keep the previous complete snapshot if the async poll fails.
         }
@@ -6657,6 +6840,7 @@ static void ScheduleAsyncLHWMStatsPoll()
             CoUninitialize();
     });
     if (!queued) {
+        g_asyncLhwmPollStartTick.store(0, std::memory_order_release);
         g_asyncLhwmPollInFlight.store(false, std::memory_order_release);
         LogLine("LibreHardwareMonitor poll worker unavailable");
     }
@@ -6670,19 +6854,50 @@ static void ApplyAsyncLHWMStatsSnapshot()
     if (sequence == 0 || sequence == appliedSequence)
         return;
 
+    // Never wait for a vendor call on the render thread. This also serializes
+    // applying/acknowledging a snapshot against quarantine and publication.
+    std::unique_lock<std::mutex> callLock(g_lhwmCallMutex, std::try_to_lock);
+    if (!callLock.owns_lock())
+        return;
+
     LhwmStatsSnapshot snap;
     {
         std::lock_guard<std::mutex> lock(g_asyncLhwmStatsMutex);
         snap = g_asyncLhwmStatsSnapshot;
     }
     appliedSequence = sequence;
-    if (!snap.valid)
+    if (!snap.valid || !IsCurrentLhwmSample(snap.generation))
         return;
+
+    const bool cpuTemperatureExpected = snap.cpuTemperatureExpected;
+    const bool gpuTemperatureExpected = snap.gpuTemperatureExpected;
+    const bool cpuTemperatureInvalid =
+        cpuTemperatureExpected && snap.lhwmCpuTemp <= 0.0f;
+    const bool gpuAppearsActive =
+        snap.gpuUsage >= 1.0f || snap.gpuPower >= 2.0f ||
+        snap.gpuCoreClockMHz >= 100.0f;
+    const bool gpuTemperatureInvalid =
+        gpuTemperatureExpected && gpuAppearsActive && snap.gpuTemp <= 0.0f;
+    const bool coreSensorsInvalid =
+        cpuTemperatureInvalid || gpuTemperatureInvalid;
+    const bool hasCoreReading = snap.lhwmCpuTemp > 0.0f || snap.gpuTemp > 0.0f;
+    if (!coreSensorsInvalid && hasCoreReading)
+        g_lhwmHasHealthySnapshot = true;
+    if (coreSensorsInvalid) {
+        ULONGLONG expected = 0;
+        g_lhwmInvalidCoreSensorsSinceTick.compare_exchange_strong(
+            expected, GetTickCount64(), std::memory_order_acq_rel);
+    } else {
+        g_lhwmInvalidCoreSensorsSinceTick.store(0, std::memory_order_release);
+    }
 
     g_lhwmCpuTemp = snap.lhwmCpuTemp;
     if (snap.lhwmCpuTemp > 0.0f) {
         g_cpuTemp = snap.lhwmCpuTemp;
         g_cpuTempAvailable = true;
+    } else if (cpuTemperatureExpected) {
+        g_cpuTemp = 0.0f;
+        g_cpuTempAvailable = false;
     }
     g_gpuTemp = snap.gpuTemp;
     g_gpuUsage = snap.gpuUsage;
@@ -6724,7 +6939,8 @@ static void ApplyAsyncLHWMStatsSnapshot()
               g_cpuClockMHz > 0.0f ? g_cpuClockMHz : 0.0f);
     SparkPush(g_gpuSpark, g_gpuSparkN, FREQ_SPARK_LEN,
               g_gpuCoreClockMHz > 0.0f ? g_gpuCoreClockMHz : 0.0f);
-    if (g_PowerRecoveryStatus.load(std::memory_order_acquire) ==
+    if (!coreSensorsInvalid && hasCoreReading &&
+        g_PowerRecoveryStatus.load(std::memory_order_acquire) ==
             PowerRecoveryStatus::Recovering &&
         g_lhwmResumeReadyTick.load(std::memory_order_acquire) == 0) {
         SetPowerRecoveryStatus(PowerRecoveryStatus::Recovered,
@@ -6739,6 +6955,9 @@ static void ScheduleComparisonPowerPoll()
         g_comparisonPowerPollInFlight.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    g_comparisonPowerPollStartTick.store(GetTickCount64(),
+                                         std::memory_order_release);
+    const auto generation = g_lhwmGeneration.load(std::memory_order_acquire);
 
     std::string cpuPowerPath;
     std::string cpuMemoryPowerPath;
@@ -6759,6 +6978,7 @@ static void ScheduleComparisonPowerPoll()
     }
 
     const bool queued = QueueComparisonPowerWorkerJob([
+        generation,
         cpuPowerPath,
         cpuMemoryPowerPath,
         cpuPlatformPowerPath,
@@ -6782,27 +7002,36 @@ static void ScheduleComparisonPowerPoll()
         };
 
         try {
-            g_comparisonCpuPower.store(
-                readPower(cpuPowerPath), std::memory_order_relaxed);
-            g_comparisonCpuMemoryPower.store(
-                readPower(cpuMemoryPowerPath), std::memory_order_relaxed);
-            g_comparisonCpuPlatformPower.store(
-                readPower(cpuPlatformPowerPath), std::memory_order_relaxed);
-            g_comparisonGpuPower.store(
-                readPower(gpuPowerPath), std::memory_order_relaxed);
-            g_comparisonDiscreteGpuPower.store(
-                discreteGpuPowerPath == gpuPowerPath
-                    ? g_comparisonGpuPower.load(std::memory_order_relaxed)
-                    : readPower(discreteGpuPowerPath),
-                std::memory_order_relaxed);
-            g_comparisonCpuFanRpm.store(
-                readPositive(cpuFanPath), std::memory_order_relaxed);
-            g_comparisonGpuFanRpm.store(
-                readPositive(gpuFanPath), std::memory_order_relaxed);
-            g_comparisonPowerSampleTick.store(
-                GetTickCount64(), std::memory_order_release);
-            g_comparisonPowerSampleSequence.fetch_add(
-                1, std::memory_order_release);
+            const float cpuPower = readPower(cpuPowerPath);
+            const float cpuMemoryPower = readPower(cpuMemoryPowerPath);
+            const float cpuPlatformPower = readPower(cpuPlatformPowerPath);
+            const float gpuPower = readPower(gpuPowerPath);
+            const float discretePower = discreteGpuPowerPath == gpuPowerPath
+                ? gpuPower : readPower(discreteGpuPowerPath);
+            const float cpuFan = readPositive(cpuFanPath);
+            const float gpuFan = readPositive(gpuFanPath);
+            std::lock_guard<std::mutex> callLock(g_lhwmCallMutex);
+            if (IsCurrentLhwmSample(generation)) {
+                g_comparisonCpuPower.store(
+                    cpuPower, std::memory_order_relaxed);
+                g_comparisonCpuMemoryPower.store(
+                    cpuMemoryPower, std::memory_order_relaxed);
+                g_comparisonCpuPlatformPower.store(
+                    cpuPlatformPower, std::memory_order_relaxed);
+                g_comparisonGpuPower.store(
+                    gpuPower, std::memory_order_relaxed);
+                g_comparisonDiscreteGpuPower.store(
+                    discretePower, std::memory_order_relaxed);
+                g_comparisonCpuFanRpm.store(
+                    cpuFan, std::memory_order_relaxed);
+                g_comparisonGpuFanRpm.store(
+                    gpuFan, std::memory_order_relaxed);
+                g_comparisonPowerSampleGeneration = generation;
+                g_comparisonPowerSampleTick.store(
+                    GetTickCount64(), std::memory_order_release);
+                g_comparisonPowerSampleSequence.fetch_add(
+                    1, std::memory_order_release);
+            }
         } catch (...) {
             // Keep the previous complete snapshot if the fast poll fails.
         }
@@ -6810,6 +7039,7 @@ static void ScheduleComparisonPowerPoll()
             CoUninitialize();
     });
     if (!queued) {
+        g_comparisonPowerPollStartTick.store(0, std::memory_order_release);
         g_comparisonPowerPollInFlight.store(false, std::memory_order_release);
         LogLine("Comparison power poll worker unavailable");
     }
@@ -6823,7 +7053,12 @@ static void ApplyComparisonPowerPollSnapshot()
     if (sequence == 0 || sequence == appliedSequence)
         return;
 
+    std::unique_lock<std::mutex> callLock(g_lhwmCallMutex, std::try_to_lock);
+    if (!callLock.owns_lock())
+        return;
     appliedSequence = sequence;
+    if (!IsCurrentLhwmSample(g_comparisonPowerSampleGeneration))
+        return;
     g_cpuPower = g_comparisonCpuPower.load(std::memory_order_relaxed);
     g_cpuMemoryPower =
         g_comparisonCpuMemoryPower.load(std::memory_order_relaxed);
@@ -6964,9 +7199,17 @@ static void RescanPowerSensors()
 {
     if (!g_lhwmInitFinished.load(std::memory_order_acquire))
         return;
-    const bool recoveringFault =
-        g_lhwmNativeFaulted.exchange(false, std::memory_order_acq_rel);
-    g_lhwmNativeFaultCode.store(0, std::memory_order_release);
+    if (g_lhwmNativeFaulted.load(std::memory_order_acquire)) {
+        if (!g_lhwmRecoveryRestartAttempted) {
+            g_lhwmProcessRestartRequested.store(true, std::memory_order_release);
+            SetPowerRecoveryStatus(PowerRecoveryStatus::Recovering,
+                                   "manual recovery of quarantined hardware provider");
+        } else {
+            SetPowerRecoveryStatus(PowerRecoveryStatus::Failed,
+                                   "hardware recovery restart already attempted; provider stays quarantined");
+        }
+        return;
+    }
     g_lhwmReadsPaused.store(false, std::memory_order_release);
     g_Config.acInputPowerPath[0] = '\0';
     g_Config.totalSystemPowerPath[0] = '\0';
@@ -6976,8 +7219,7 @@ static void RescanPowerSensors()
         SetPowerRecoveryStatus(PowerRecoveryStatus::Recovering,
                                "manual sensor rescan");
     }
-    LogLine("Hardware sensor rescan requested: recoveringFault=%d",
-            recoveringFault ? 1 : 0);
+    LogLine("Hardware sensor rescan requested: recoveringFault=0");
 }
 
 static void ProcessLhwmRescanRequest()
@@ -6996,6 +7238,102 @@ static void ProcessLhwmRescanRequest()
     StartLhwmInitializationThread();
 }
 
+static void MonitorLhwmHealth()
+{
+    if (g_lhwmNativeFaulted.load(std::memory_order_acquire)) {
+        if (!g_lhwmFaultHandled) {
+            g_lhwmFaultHandled = true;
+            // Do not let the last pre-fault reading survive as live telemetry.
+            g_lhwmCpuTemp = 0.0f;
+            g_cpuTemp = 0.0f;
+            g_cpuTempAvailable = false;
+            g_gpuTemp = 0.0f;
+            g_gpuMemTemp = 0.0f;
+            g_gpuUsage = 0.0f;
+            g_cpuPower = g_cpuMemoryPower = g_cpuPlatformPower = 0.0f;
+            g_gpuPower = g_discreteGpuPower = 0.0f;
+            g_gpuCoreClockMHz = 0.0f;
+            g_gpuFanRpm = 0.0f;
+            if (ShouldRestartFaultedLhwm(g_lhwmHasHealthySnapshot,
+                                       g_lhwmRecoveryRestartAttempted)) {
+                g_lhwmProcessRestartRequested.store(true, std::memory_order_release);
+                SetPowerRecoveryStatus(PowerRecoveryStatus::Recovering,
+                                       "native hardware fault requires a fresh process");
+                LogLine("LibreHardwareMonitor native fault after healthy sampling; one recovery restart requested");
+            } else {
+                SetPowerRecoveryStatus(PowerRecoveryStatus::Failed,
+                                       "native hardware fault; automatic restart suppressed");
+                LogLine("LibreHardwareMonitor remains quarantined: healthyBefore=%d restartAttempted=%d",
+                        g_lhwmHasHealthySnapshot ? 1 : 0,
+                        g_lhwmRecoveryRestartAttempted ? 1 : 0);
+            }
+        }
+        return;
+    }
+    if (!g_lhwmInitFinished.load(std::memory_order_acquire))
+        return;
+
+    const ULONGLONG now = GetTickCount64();
+    const bool asyncInFlight =
+        g_asyncLhwmPollInFlight.load(std::memory_order_acquire);
+    const bool comparisonInFlight =
+        g_comparisonPowerPollInFlight.load(std::memory_order_acquire);
+    const ULONGLONG lastAutomaticRescanTick =
+        g_lhwmLastAutomaticRescanTick.load(std::memory_order_acquire);
+    const bool retryCooldownElapsed =
+        lastAutomaticRescanTick == 0 || now < lastAutomaticRescanTick ||
+        now - lastAutomaticRescanTick >= kLhwmAutomaticRescanCooldownMs;
+    if (!asyncInFlight && !comparisonInFlight &&
+        !g_lhwmAvailable.load(std::memory_order_acquire) &&
+        g_lhwmEverInitializedSuccessfully.load(std::memory_order_acquire) &&
+        !g_lhwmNativeFaulted.load(std::memory_order_acquire) &&
+        g_lhwmResumeReadyTick.load(std::memory_order_acquire) == 0 &&
+        retryCooldownElapsed) {
+        g_lhwmLastAutomaticRescanTick.store(now, std::memory_order_release);
+        g_lhwmRescanRequested.store(true, std::memory_order_release);
+        SetPowerRecoveryStatus(PowerRecoveryStatus::Recovering,
+                               "hardware provider reinitialization retry");
+        LogLine("LibreHardwareMonitor automatic retry requested after failed reinitialization");
+        return;
+    }
+    const ULONGLONG pollStartTick = asyncInFlight
+        ? g_asyncLhwmPollStartTick.load(std::memory_order_acquire)
+        : (comparisonInFlight
+            ? g_comparisonPowerPollStartTick.load(std::memory_order_acquire)
+            : 0);
+    const LhwmRecoveryAction action = DecideLhwmRecoveryAction(
+        now,
+        asyncInFlight || comparisonInFlight,
+        pollStartTick,
+        g_lhwmDeviceRecoveryPending.load(std::memory_order_acquire),
+        g_lhwmResumeReadyTick.load(std::memory_order_acquire),
+        g_lhwmInvalidCoreSensorsSinceTick.load(std::memory_order_acquire),
+        lastAutomaticRescanTick);
+
+    if (action == LhwmRecoveryAction::RestartProcess) {
+        if (!g_lhwmRecoveryRestartAttempted &&
+            !g_lhwmProcessRestartRequested.exchange(
+                true, std::memory_order_acq_rel)) {
+            g_lhwmAvailable.store(false, std::memory_order_release);
+            g_lhwmReadsPaused.store(true, std::memory_order_release);
+            SetPowerRecoveryStatus(PowerRecoveryStatus::Recovering,
+                                   "hardware polling call stalled");
+            LogLine("LibreHardwareMonitor poll stalled for at least %llu ms; process restart requested",
+                    kLhwmPollHangTimeoutMs);
+        }
+        return;
+    }
+
+    if (action == LhwmRecoveryAction::Rescan && LhwmReadsAllowed()) {
+        g_lhwmInvalidCoreSensorsSinceTick.store(0, std::memory_order_release);
+        g_lhwmLastAutomaticRescanTick.store(now, std::memory_order_release);
+        g_lhwmRescanRequested.store(true, std::memory_order_release);
+        SetPowerRecoveryStatus(PowerRecoveryStatus::Recovering,
+                               "temperature sensors became invalid");
+        LogLine("LibreHardwareMonitor automatic rescan requested: invalid core temperature sensors");
+    }
+}
+
 static void CopyFileIfExists(
     const std::filesystem::path& source,
     const std::filesystem::path& destination)
@@ -7007,6 +7345,46 @@ static void CopyFileIfExists(
             source, destination,
             std::filesystem::copy_options::overwrite_existing, fileError);
     }
+}
+
+static std::string DescribeOverlayDisplay()
+{
+    RECT client{};
+    const bool host = g_Mode == MODE_OVERLAY && g_hwnd && IsWindow(g_hwnd);
+    const bool measured = host && GetClientRect(g_hwnd, &client) &&
+        !IsRectEmpty(&client) && !IsRectEmpty(&g_overlayBounds);
+    const bool outside = measured && (g_overlayBounds.left < client.left ||
+        g_overlayBounds.top < client.top || g_overlayBounds.right > client.right ||
+        g_overlayBounds.bottom > client.bottom);
+    std::ostringstream out;
+    out << "显示开关=" << (g_OvlVisible ? "开" : "关")
+        << " 策略隐藏=" << (g_FullscreenAutoHidden ? "是" : "否")
+        << " 原因=" << g_DesktopVisibilityReason
+        << " 窗口=" << (!host ? "不存在" : IsIconic(g_hwnd) ? "最小化" :
+                         IsWindowVisible(g_hwnd) ? "可见" : "隐藏")
+        << " 面板(客户区)=" << g_overlayBounds.left << "," << g_overlayBounds.top
+        << "," << g_overlayBounds.right << "," << g_overlayBounds.bottom
+        << " 客户区尺寸=" << client.right << "x" << client.bottom
+        << " 越界=" << (!measured ? "未知" : outside ? "是" : "否")
+        << " 渲染恢复=" << (g_D3DRecoveryPending ? "是" : "否")
+        << " 窗口恢复=" << (g_OverlayHostRecoveryPending ? "是" : "否")
+        << " Present=";
+    if (g_LastOverlaySuccessfulPresentTick || g_LastOverlayPresentResult != S_OK)
+        out << "0x" << std::hex << static_cast<unsigned long>(g_LastOverlayPresentResult) << std::dec;
+    else
+        out << "尚无结果";
+    out << " 距上次成功提交=";
+    if (g_LastOverlaySuccessfulPresentTick)
+        out << GetTickCount64() - g_LastOverlaySuccessfulPresentTick << " ms";
+    else
+        out << "尚无成功提交";
+    return out.str();
+}
+
+static void QueueOverlayRestore()
+{
+    LogLine("Overlay before tray restore: %s", DescribeOverlayDisplay().c_str());
+    g_OverlayRestoreRequested = true;
 }
 
 static bool ExportDiagnosticsPackage(std::wstring& outDirectory)
@@ -7042,7 +7420,7 @@ static bool ExportDiagnosticsPackage(std::wstring& outDirectory)
         out << "Last config recovery: " << g_lastConfigRecoveryReason << " -> " << g_lastConfigBackupPath << "\n";
     out << "\nRuntime\n";
     out << "Admin: " << (g_isAdmin ? "yes" : "no") << "\n";
-    out << "Overlay visible: " << (g_OvlVisible ? "yes" : "no") << "\n";
+    out << DescribeOverlayDisplay() << "\n";
     out << "Desktop-only mode: " << (g_Config.desktopOnlyMode ? "yes" : "no") << "\n";
     out << "Video fullscreen distinction: "
         << (g_Config.videoFullscreenDetectionEnabled ? "yes" : "no") << "\n";
@@ -7204,7 +7582,8 @@ static bool SetClipboardTextUtf8(const char* text)
     MultiByteToWideChar(CP_UTF8, 0, text, -1, destination, length);
     GlobalUnlock(memory);
 
-    if (!OpenClipboard(g_hwnd)) {
+    const HWND owner = IsWindow(g_hwnd) ? g_hwnd : g_trayHwnd.load(std::memory_order_acquire);
+    if (!owner || !OpenClipboard(owner)) {
         GlobalFree(memory);
         return false;
     }
@@ -7236,6 +7615,7 @@ static bool CopyDiagnosticSummaryToClipboard()
         "Overlay：%s，布局=%d，仅桌面=%s\r\n"
         "目标：PID %lu，%s\r\n"
         "FPS：实时 %.1f，自动 %.1f，ETW=%s\r\n"
+        "帧数据源：%s，模式=%d，回退=%s，算法=%s\r\n"
         "GPU：#%d %s\r\n"
         "LHWM：%s，样本年龄=%s%llu ms，隔离=%s\r\n"
         "CPU：%.0f%% %.0f°C %.1fW\r\n"
@@ -7249,6 +7629,10 @@ static bool CopyDiagnosticSummaryToClipboard()
         static_cast<unsigned long>(targetPid),
         g_targetProcessName[0] ? g_targetProcessName : "N/A",
         fps, autoFps, g_etwAvailable ? "可用" : "不可用",
+        g_FeatureContext.frameProviderName,
+        g_FeatureContext.frameDataSourceMode,
+        g_FeatureContext.frameProviderFallbackActive ? "是" : "否",
+        g_FeatureContext.frameAlgorithmVersion,
         g_Config.selectedGpu, gpuName.empty() ? "N/A" : gpuName.c_str(),
         g_lhwmAvailable.load(std::memory_order_acquire) ? "可用" : "不可用",
         sampleTick > 0 ? "" : "N/A ", sampleAge,
@@ -7263,50 +7647,139 @@ static bool CopyDiagnosticSummaryToClipboard()
             ? g_FeatureContext.automaticSystemPowerSource : "N/A",
         static_cast<int>(g_PowerRecoveryStatus.load(std::memory_order_acquire)));
 
-    const bool copied = SetClipboardTextUtf8(summary);
+    const std::string text = std::string(summary) + DescribeOverlayDisplay() + "\r\n";
+    const bool copied = SetClipboardTextUtf8(text.c_str());
     LogLine("Diagnostic summary copy: %s", copied ? "ok" : "failed");
     return copied;
 }
 
 static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float ramTotal)
 {
+    const auto frameSnapshotUsedForFps = g_currentTelemetrySnapshot;
+    const ULONGLONG telemetryTick = fpsoverlay::time::MonotonicNowMs();
+    fpsoverlay::telemetry::CompatibilityTelemetryInput telemetryInput;
+    telemetryInput.cpuUsagePercent = cpuUsage;
+    telemetryInput.hasCpuUsage = std::isfinite(cpuUsage) && cpuUsage >= 0.0f;
+    telemetryInput.cpuTemperatureC = g_cpuTemp;
+    telemetryInput.hasCpuTemperature = g_cpuTempAvailable && g_cpuTemp > 0.0f;
+    telemetryInput.cpuPackagePowerW = g_cpuPower;
+    telemetryInput.hasCpuPackagePower = ValidLaptopPowerValue(g_cpuPower);
+    telemetryInput.gpuUsagePercent = g_gpuUsage;
+    telemetryInput.hasGpuUsage = std::isfinite(g_gpuUsage) && g_gpuUsage >= 0.0f;
+    telemetryInput.gpuTemperatureC = g_gpuTemp;
+    telemetryInput.hasGpuTemperature =
+        g_lhwmAvailable.load(std::memory_order_acquire) && g_gpuTemp > 0.0f;
+    telemetryInput.gpuPowerW = g_gpuPower;
+    telemetryInput.hasGpuPower = ValidLaptopPowerValue(g_gpuPower);
+    telemetryInput.ramUsedGb = ramUsed;
+    telemetryInput.ramTotalGb = ramTotal;
+    telemetryInput.vramUsedGb = g_vramUsed;
+    telemetryInput.vramTotalGb = g_vramTotal;
+    telemetryInput.systemPowerW = g_totalSystemPower;
+    telemetryInput.hasSystemPower = ValidLaptopPowerValue(g_totalSystemPower);
+    telemetryInput.sampledAtTickMs = telemetryTick;
+    telemetryInput.hardwareSampledAtTickMs =
+        g_asyncLhwmStatsSampleTick.load(std::memory_order_acquire);
+    telemetryInput.powerSampledAtTickMs =
+        g_comparisonPowerSampleTick.load(std::memory_order_acquire);
+    telemetryInput.staleAfterMs = (std::max)(
+        5000ULL, static_cast<ULONGLONG>(g_Config.refreshMs) * 3ULL);
+    g_frameTelemetry.TickAndPublish(telemetryInput);
+    g_currentTelemetrySnapshot = g_frameTelemetry.ReadSnapshot();
+
     FeatureContext ctx;
     ctx.fps = fps;
     ctx.frametimeMs = fps > 0.0f ? 1000.0f / fps : 0.0f;
-    ctx.frameTimeStatsProcessId =
-        g_frameTimeStatsProcessId.load(std::memory_order_acquire);
-    ctx.frameTimeSampleCount =
-        g_frameTimeSampleCount.load(std::memory_order_relaxed);
-    ctx.frameTimeOnePercentLowFps =
-        g_frameTimeOnePercentLowFps.load(std::memory_order_relaxed);
+    const DWORD currentTargetPid =
+        g_targetPid.load(std::memory_order_relaxed);
+    const auto frameTelemetrySnapshot =
+        frameSnapshotUsedForFps &&
+        frameSnapshotUsedForFps->target.processId == currentTargetPid
+            ? frameSnapshotUsedForFps : g_currentTelemetrySnapshot;
+    const auto officialFrame = frameTelemetrySnapshot
+        ? frameTelemetrySnapshot->officialFrame : nullptr;
+    if (frameTelemetrySnapshot) {
+        ctx.frameDataSourceMode = static_cast<int>(
+            frameTelemetrySnapshot->requestedFrameMode);
+        ctx.frameProviderFallbackActive =
+            frameTelemetrySnapshot->frameProviderFallbackActive;
+        ctx.presentMonHealthy = frameTelemetrySnapshot->presentMonHealthy;
+        ctx.frameProviderSource =
+            frameTelemetrySnapshot->activeFrameSource ==
+                    fpsoverlay::telemetry::FrameSource::PresentMon
+                ? FeatureFrameProviderSource::PresentMon
+                : FeatureFrameProviderSource::LegacyEtw;
+        snprintf(ctx.frameProviderName, sizeof(ctx.frameProviderName), "%s",
+                 FrameSourceDisplayName(
+                     frameTelemetrySnapshot->activeFrameSource));
+        snprintf(ctx.frameProviderDetail, sizeof(ctx.frameProviderDetail), "%s",
+                 frameTelemetrySnapshot->frameProviderDetail.c_str());
+        snprintf(ctx.frameAlgorithmVersion,
+                 sizeof(ctx.frameAlgorithmVersion), "%s",
+                 frameTelemetrySnapshot->frameAlgorithmVersion.c_str());
+        snprintf(ctx.presentMonVersion, sizeof(ctx.presentMonVersion), "%s",
+                 frameTelemetrySnapshot->presentMonVersion.c_str());
+        static int s_lastLoggedFrameMode = -1;
+        static fpsoverlay::telemetry::FrameSource s_lastLoggedFrameSource =
+            fpsoverlay::telemetry::FrameSource::Unknown;
+        static bool s_lastLoggedFrameFallback = false;
+        static bool s_lastLoggedPresentMonHealthy = false;
+        static std::string s_lastLoggedFrameDetail;
+        if (s_lastLoggedFrameMode != ctx.frameDataSourceMode ||
+            s_lastLoggedFrameSource !=
+                frameTelemetrySnapshot->activeFrameSource ||
+            s_lastLoggedFrameFallback != ctx.frameProviderFallbackActive ||
+            s_lastLoggedPresentMonHealthy != ctx.presentMonHealthy ||
+            s_lastLoggedFrameDetail != ctx.frameProviderDetail) {
+            const auto diagnostics = g_frameTelemetry.ReadDiagnostics();
+            LogLine("Frame source: mode=%s active=%s fallback=%d pmHealthy=%d "
+                    "pmState=%s pmSamples=%llu detail=%s",
+                    fpsoverlay::telemetry::ToString(
+                        frameTelemetrySnapshot->requestedFrameMode),
+                    fpsoverlay::telemetry::ToString(
+                        frameTelemetrySnapshot->activeFrameSource),
+                    ctx.frameProviderFallbackActive ? 1 : 0,
+                    ctx.presentMonHealthy ? 1 : 0,
+                    fpsoverlay::telemetry::ToString(
+                        diagnostics.presentMon.state),
+                    static_cast<unsigned long long>(
+                        diagnostics.presentMon.sampleCount),
+                    ctx.frameProviderDetail[0]
+                        ? ctx.frameProviderDetail : "N/A");
+            s_lastLoggedFrameMode = ctx.frameDataSourceMode;
+            s_lastLoggedFrameSource =
+                frameTelemetrySnapshot->activeFrameSource;
+            s_lastLoggedFrameFallback = ctx.frameProviderFallbackActive;
+            s_lastLoggedPresentMonHealthy = ctx.presentMonHealthy;
+            s_lastLoggedFrameDetail = ctx.frameProviderDetail;
+        }
+    }
+    if (officialFrame) {
+        ctx.frameTimeStatsProcessId = officialFrame->frameTimeStatsProcessId;
+        ctx.frameTimeSampleCount = officialFrame->frameTimeSampleCount;
+        ctx.frameTimeOnePercentLowFps = static_cast<float>(
+            officialFrame->onePercentLowFps.value);
+    }
     ctx.hasFrameTimeOnePercentLowFps =
         ctx.frameTimeStatsProcessId != 0 &&
-        ctx.frameTimeStatsProcessId == g_targetPid.load(std::memory_order_relaxed) &&
+        ctx.frameTimeStatsProcessId == currentTargetPid &&
         ctx.frameTimeSampleCount >= 30 &&
+        officialFrame && officialFrame->onePercentLowFps.available &&
         std::isfinite(ctx.frameTimeOnePercentLowFps) &&
         ctx.frameTimeOnePercentLowFps > 0.0f;
-    static PublishedFrameTimeHistogram s_frameTimeHistogramCache;
-    static unsigned long long s_frameTimeHistogramSequence = 0;
-    const unsigned long long publishedHistogramSequence =
-        g_frameTimeHistogramSequence.load(std::memory_order_acquire);
-    if (publishedHistogramSequence != 0 &&
-        publishedHistogramSequence != s_frameTimeHistogramSequence) {
-        std::lock_guard<std::mutex> lock(g_frameTimeHistogramMutex);
-        s_frameTimeHistogramCache = g_frameTimeHistogram;
-        s_frameTimeHistogramSequence =
-            g_frameTimeHistogramSequence.load(std::memory_order_acquire);
-    }
-    if (s_frameTimeHistogramSequence != 0) {
-        ctx.frameTimeHistogramCounts = s_frameTimeHistogramCache.counts.data();
-        ctx.frameTimeHistogramSumsMs = s_frameTimeHistogramCache.sumsMs.data();
-        ctx.frameTimeHistogramBinCount = s_frameTimeHistogramCache.counts.size();
-        ctx.frameTimeHistogramBinWidthMs = kFrameTimeBinWidthMs;
-        ctx.frameTimeHistogramSequence = s_frameTimeHistogramSequence;
-        ctx.frameTimeHistogramSegment = s_frameTimeHistogramCache.segment;
-        ctx.frameTimeHistogramTotalSamples =
-            s_frameTimeHistogramCache.totalSamples;
-        ctx.frameTimeHistogramSource = s_frameTimeHistogramCache.source;
-        ctx.frameTimeHistogramProcessId = s_frameTimeHistogramCache.processId;
+    if (officialFrame && officialFrame->frameTimeHistogram) {
+        const auto& histogram = *officialFrame->frameTimeHistogram;
+        ctx.frameTimeHistogramCounts = histogram.counts.data();
+        ctx.frameTimeHistogramSumsMs = histogram.sumsMs.data();
+        ctx.frameTimeHistogramBinCount = histogram.counts.size();
+        ctx.frameTimeHistogramBinWidthMs =
+            fpsoverlay::telemetry::kFrameTimeBinWidthMs;
+        ctx.frameTimeHistogramSequence =
+            officialFrame->frameTimeHistogramSequence;
+        ctx.frameTimeHistogramSegment = histogram.segment;
+        ctx.frameTimeHistogramTotalSamples = histogram.totalSamples;
+        ctx.frameTimeHistogramSource = histogram.sourceId;
+        ctx.frameTimeHistogramProcessId = histogram.processId;
     }
 
     ctx.cpuUsage = cpuUsage;
@@ -7636,189 +8109,19 @@ static void WINAPI EtwCallback(PEVENT_RECORD pEvent)
     }
 
     if (!isValidPresentEvent) return;
+    g_etwLastEventTick.store(GetTickCount64(), std::memory_order_release);
 
     double ts = (double)pEvent->EventHeader.TimeStamp.QuadPart / g_qpcFreq;
     UpdateAutoFpsCandidate(pid, isDxgiEvent, isD3D9Event, isDxgKrnlOnlyEvent, ts);
 
     DWORD target = g_targetPid.load(std::memory_order_relaxed);
     if (target == 0 || pid != target) return;
-
-    // One-second FPS accumulator and bounded frame-time histograms. All state
-    // below is owned by the ETW consumer thread.
-    static DWORD s_lastPid   = 0;
-    static double s_startTs  = 0;
-    static int   s_dxgiCount = 0;      // Count of DXGI events (DirectX 10/11/12)
-    static int   s_d3d9Count = 0;      // Count of D3D9 events
-    static int   s_dxgKrnlCount = 0;   // Count of DxgKrnl-only events (Vulkan/OpenGL)
-    static constexpr double kMaxEtwWindowSeconds = 2.5;
-    static EtwFrameTimeStats s_dxgiFrameTimes;
-    static EtwFrameTimeStats s_d3d9FrameTimes;
-    static EtwFrameTimeStats s_dxgKrnlFrameTimes;
-    static unsigned long long s_seenResetGeneration = 0;
-    static unsigned long long s_frameTimeSegment = 1;
-
-    const auto resetFrameTimes = [](EtwFrameTimeStats& stats) {
-        stats = EtwFrameTimeStats{};
-    };
-    const auto recordFrameTime = [ts](EtwFrameTimeStats& stats) {
-        if (stats.lastTimestamp > 0.0) {
-            const double elapsedMs = (ts - stats.lastTimestamp) * 1000.0;
-            if (elapsedMs > 0.0 && elapsedMs <= 1000.0) {
-                const size_t bin = (std::min)(
-                    kFrameTimeBinCount - 1,
-                    static_cast<size_t>(elapsedMs / kFrameTimeBinWidthMs));
-                ++stats.counts[bin];
-                stats.sumsMs[bin] += elapsedMs;
-                ++stats.totalSamples;
-            }
-        }
-        stats.lastTimestamp = ts;
-    };
-    const auto publishOnePercentLow = [pid](const EtwFrameTimeStats& stats,
-                                            unsigned int source) {
-        PublishFrameTimeHistogram(pid, s_frameTimeSegment, source, stats);
-        if (stats.totalSamples < 30) {
-            g_frameTimeOnePercentLowFps.store(0.0f, std::memory_order_relaxed);
-            g_frameTimeSampleCount.store(stats.totalSamples,
-                                         std::memory_order_relaxed);
-            g_frameTimeStatsProcessId.store(pid, std::memory_order_release);
-            return;
-        }
-        unsigned long long remaining = (std::max)(
-            1ULL, static_cast<unsigned long long>(
-                      std::ceil(static_cast<double>(stats.totalSamples) * 0.01)));
-        const unsigned long long requested = remaining;
-        double slowFrameTimeSumMs = 0.0;
-        for (size_t reverse = kFrameTimeBinCount;
-             reverse > 0 && remaining > 0; --reverse) {
-            const size_t index = reverse - 1;
-            const unsigned int count = stats.counts[index];
-            if (count == 0)
-                continue;
-            const unsigned long long take = (std::min)(
-                remaining, static_cast<unsigned long long>(count));
-            slowFrameTimeSumMs += stats.sumsMs[index] *
-                static_cast<double>(take) / static_cast<double>(count);
-            remaining -= take;
-        }
-        const double averageSlowFrameTimeMs =
-            slowFrameTimeSumMs / static_cast<double>(requested);
-        const float lowFps = averageSlowFrameTimeMs > 0.0
-            ? static_cast<float>(1000.0 / averageSlowFrameTimeMs) : 0.0f;
-        g_frameTimeOnePercentLowFps.store(
-            std::isfinite(lowFps) && lowFps > 0.0f ? lowFps : 0.0f,
-            std::memory_order_relaxed);
-        g_frameTimeSampleCount.store(stats.totalSamples,
-                                     std::memory_order_relaxed);
-        g_frameTimeStatsProcessId.store(pid, std::memory_order_release);
-    };
-
-    const unsigned long long resetGeneration =
-        g_frameTimeResetGeneration.load(std::memory_order_acquire);
-    if (resetGeneration != s_seenResetGeneration) {
-        s_seenResetGeneration = resetGeneration;
-        ++s_frameTimeSegment;
-        s_lastPid = pid;
-        s_dxgiCount = 0;
-        s_d3d9Count = 0;
-        s_dxgKrnlCount = 0;
-        s_startTs = ts;
-        resetFrameTimes(s_dxgiFrameTimes);
-        resetFrameTimes(s_d3d9FrameTimes);
-        resetFrameTimes(s_dxgKrnlFrameTimes);
-        g_frameTimeOnePercentLowFps.store(0.0f, std::memory_order_relaxed);
-        g_frameTimeSampleCount.store(0, std::memory_order_relaxed);
-        g_frameTimeStatsProcessId.store(pid, std::memory_order_release);
-        return;
-    }
-
-    if (pid != s_lastPid) { 
-        s_lastPid = pid; 
-        ++s_frameTimeSegment;
-        s_dxgiCount = 0;
-        s_d3d9Count = 0;
-        s_dxgKrnlCount = 0;
-        s_startTs = ts; 
-        resetFrameTimes(s_dxgiFrameTimes);
-        resetFrameTimes(s_d3d9FrameTimes);
-        resetFrameTimes(s_dxgKrnlFrameTimes);
-        g_frameTimeOnePercentLowFps.store(0.0f, std::memory_order_relaxed);
-        g_frameTimeSampleCount.store(0, std::memory_order_relaxed);
-        g_frameTimeStatsProcessId.store(pid, std::memory_order_release);
-        return; 
-    }
-
-    if (isDxgiEvent) recordFrameTime(s_dxgiFrameTimes);
-    if (isD3D9Event) recordFrameTime(s_d3d9FrameTimes);
-    if (isDxgKrnlOnlyEvent) recordFrameTime(s_dxgKrnlFrameTimes);
-
-    // Count events by source
-    if (isDxgiEvent) s_dxgiCount++;
-    if (isD3D9Event) s_d3d9Count++;
-    if (isDxgKrnlOnlyEvent) s_dxgKrnlCount++;
-    
-    double elapsed = ts - s_startTs;
-    if (elapsed > kMaxEtwWindowSeconds) {
-        s_dxgiCount = 0;
-        s_d3d9Count = 0;
-        s_dxgKrnlCount = 0;
-        s_startTs = ts;
-        g_gameFps.store(0.0f, std::memory_order_relaxed);
-        g_gameFpsSampleTick.store(0, std::memory_order_release);
-        return;
-    }
-    if (elapsed >= 1.0) {
-        // Prioritize DXGI/D3D9 (explicit game API calls) over DxgKrnl (kernel-level)
-        // This filters out desktop apps like explorer.exe that only show up in DxgKrnl
-        //
-        // Priority:
-        // 1. D3D9 events = DirectX 9 game
-        // 2. DXGI events = DirectX 10/11/12 game  
-        // 3. ONLY if no DXGI/D3D9 events, use DxgKrnl = Vulkan/OpenGL game
-        //
-        // Desktop apps (explorer, terminals, browsers) go through DWM which uses DxgKrnl,
-        // but they don't call DXGI/D3D9 Present directly, so they get filtered out.
-        
-        int frameCount = 0;
-        
-        if (s_d3d9Count > 0) {
-            // DirectX 9 game - use D3D9 count
-            frameCount = s_d3d9Count;
-        } else if (s_dxgiCount > 0) {
-            // DirectX 10/11/12 game - use DXGI count
-            frameCount = s_dxgiCount;
-        } else if (s_dxgKrnlCount > 0) {
-            // No DXGI/D3D9 events, only DxgKrnl
-            // This could be Vulkan/OpenGL OR a desktop app through DWM
-            // 
-            // Filter: Only count as a game if FPS >= 20
-            // Real games render at 20+ FPS, desktop apps typically < 20 FPS
-            float potentialFps = (float)s_dxgKrnlCount / (float)elapsed;
-            if (potentialFps >= 20.0f) {
-                frameCount = s_dxgKrnlCount;
-            }
-            // If < 20 FPS, treat as desktop app (frameCount stays 0)
-        }
-        
-        if (frameCount >= 2) {
-            g_gameFps.store((float)frameCount / (float)elapsed, std::memory_order_relaxed);
-            g_gameFpsSampleTick.store(GetTickCount64(), std::memory_order_release);
-            if (s_d3d9Count > 0)
-                publishOnePercentLow(s_d3d9FrameTimes, 1);
-            else if (s_dxgiCount > 0)
-                publishOnePercentLow(s_dxgiFrameTimes, 2);
-            else
-                publishOnePercentLow(s_dxgKrnlFrameTimes, 3);
-        } else {
-            g_gameFps.store(0.0f, std::memory_order_relaxed);
-            g_gameFpsSampleTick.store(0, std::memory_order_release);
-        }
-        
-        s_dxgiCount = 0;
-        s_d3d9Count = 0;
-        s_dxgKrnlCount = 0;
-        s_startTs = ts;
-    }
+    const auto source = isD3D9Event
+        ? fpsoverlay::telemetry::LegacyPresentSource::D3D9
+        : (isDxgiEvent
+               ? fpsoverlay::telemetry::LegacyPresentSource::Dxgi
+               : fpsoverlay::telemetry::LegacyPresentSource::DxgKrnl);
+    g_frameTelemetry.OnLegacyPresent(pid, source, ts);
 }
 
 #if defined(FPSOVERLAY_UI_QA)
@@ -7828,8 +8131,11 @@ static bool RunEtwAccumulatorSelfTest()
     const DWORD processId = GetCurrentProcessId();
     g_qpcFreq = 1000.0;
     g_targetPid.store(processId, std::memory_order_relaxed);
+    snprintf(g_targetProcessName, sizeof(g_targetProcessName), "%s",
+             "headless-etw-adapter.exe");
     g_etwRunning.store(true, std::memory_order_relaxed);
     ResetGameFpsForTargetChange();
+    g_frameTelemetry.StartLegacy();
 
     EVENT_RECORD event = {};
     event.EventHeader.ProviderId = DXGI_PROVIDER;
@@ -7841,15 +8147,22 @@ static bool RunEtwAccumulatorSelfTest()
         EtwCallback(&event);
         timestamp += 16;
     }
+    fpsoverlay::telemetry::CompatibilityTelemetryInput selfTestInput;
+    selfTestInput.sampledAtTickMs = fpsoverlay::time::MonotonicNowMs();
+    g_frameTelemetry.TickAndPublish(selfTestInput);
     const float steadyFps = GetFreshGameFps();
-    const float onePercentLow =
-        g_frameTimeOnePercentLowFps.load(std::memory_order_relaxed);
-    const unsigned long long frameSamples =
-        g_frameTimeSampleCount.load(std::memory_order_relaxed);
+    const auto telemetry = g_frameTelemetry.ReadSnapshot();
+    const auto legacy = telemetry ? telemetry->officialFrame : nullptr;
+    const float onePercentLow = legacy
+        ? static_cast<float>(legacy->onePercentLowFps.value) : 0.0f;
+    const unsigned long long frameSamples = legacy
+        ? legacy->frameTimeSampleCount : 0;
 
     timestamp += 30000;
     event.EventHeader.TimeStamp.QuadPart = timestamp;
     EtwCallback(&event);
+    selfTestInput.sampledAtTickMs = fpsoverlay::time::MonotonicNowMs();
+    g_frameTelemetry.TickAndPublish(selfTestInput);
     const bool staleGapRejected = GetFreshGameFps() == 0.0f;
     const bool passed = steadyFps >= 55.0f && steadyFps <= 70.0f &&
                         onePercentLow >= 55.0f && onePercentLow <= 70.0f &&
@@ -7857,7 +8170,9 @@ static bool RunEtwAccumulatorSelfTest()
 
     g_etwRunning.store(false, std::memory_order_relaxed);
     g_targetPid.store(0, std::memory_order_relaxed);
+    g_targetProcessName[0] = '\0';
     ResetGameFpsForTargetChange();
+    g_frameTelemetry.StopLegacy();
     g_qpcFreq = previousFrequency;
     return passed;
 }
@@ -7865,6 +8180,12 @@ static bool RunEtwAccumulatorSelfTest()
 
 static bool StartEtwSession()
 {
+    if (g_etwSession != 0 ||
+        (g_etwTrace != 0 && g_etwTrace != (TRACEHANDLE)INVALID_HANDLE_VALUE) ||
+        g_etwThread.joinable()) {
+        StopEtwSession();
+    }
+
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
     g_qpcFreq = (double)freq.QuadPart;
@@ -7887,13 +8208,20 @@ static bool StartEtwSession()
     buf.p.LoggerNameOffset    = offsetof(decltype(buf), name);
 
     ULONG rc = StartTraceA(&g_etwSession, ETW_SESSION_NAME, &buf.p);
-    if (rc != ERROR_SUCCESS) return false;
+    if (rc != ERROR_SUCCESS) {
+        LogLine("Legacy ETW session start failed: err=%lu",
+                static_cast<unsigned long>(rc));
+        g_etwSession = 0;
+        return false;
+    }
 
     // Enable DXGI provider for DirectX 10/11/12 Present events
     rc = EnableTraceEx2(g_etwSession, &DXGI_PROVIDER,
                         EVENT_CONTROL_CODE_ENABLE_PROVIDER,
                         TRACE_LEVEL_INFORMATION, 0, 0, 0, nullptr);
     if (rc != ERROR_SUCCESS) {
+        LogLine("Legacy ETW DXGI provider enable failed: err=%lu",
+                static_cast<unsigned long>(rc));
         ZeroMemory(&buf, sizeof(buf));
         buf.p.Wnode.BufferSize = sizeof(buf);
         buf.p.LoggerNameOffset = offsetof(decltype(buf), name);
@@ -7908,16 +8236,25 @@ static bool StartEtwSession()
                         TRACE_LEVEL_INFORMATION, 0, 0, 0, nullptr);
     // D3D9 provider is optional - continue if it fails
 
-    // Enable DxgKrnl provider for Vulkan, OpenGL, and all other graphics APIs
-    // The Present keyword (0x8000000) captures Present, Flip, and Blit events at the kernel level
-    rc = EnableTraceEx2(g_etwSession, &DXGKRNL_PROVIDER,
-                        EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                        TRACE_LEVEL_INFORMATION, 
-                        DXGKRNL_KEYWORD_PRESENT | DXGKRNL_KEYWORD_BASE, 
-                        0, 0, nullptr);
-    if (rc != ERROR_SUCCESS) {
-        // DxgKrnl failed - continue anyway with just DXGI (DirectX will still work)
-        // This might fail on older Windows versions or without proper permissions
+    // PresentMon may need exclusive access to the privileged DxgKrnl event set.
+    // Experimental modes keep DXGI/D3D9 Legacy fallback but reserve DxgKrnl.
+    const bool enableLegacyDxgKrnl =
+        g_Config.frameDataSourceMode ==
+        static_cast<int>(
+            fpsoverlay::telemetry::FrameDataSourceMode::LegacyEtw);
+    if (enableLegacyDxgKrnl) {
+        rc = EnableTraceEx2(g_etwSession, &DXGKRNL_PROVIDER,
+                            EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                            TRACE_LEVEL_INFORMATION,
+                            DXGKRNL_KEYWORD_PRESENT | DXGKRNL_KEYWORD_BASE,
+                            0, 0, nullptr);
+        if (rc != ERROR_SUCCESS) {
+            LogLine("Legacy ETW DxgKrnl provider unavailable: err=%lu",
+                    static_cast<unsigned long>(rc));
+        }
+    } else {
+        LogLine("Legacy ETW DxgKrnl provider reserved for PresentMon mode=%d",
+                g_Config.frameDataSourceMode);
     }
 
     EVENT_TRACE_LOGFILEA logFile = {};
@@ -7927,22 +8264,50 @@ static bool StartEtwSession()
 
     g_etwTrace = OpenTraceA(&logFile);
     if (g_etwTrace == (TRACEHANDLE)INVALID_HANDLE_VALUE) {
+        const DWORD openError = GetLastError();
         ZeroMemory(&buf, sizeof(buf));
         buf.p.Wnode.BufferSize = sizeof(buf);
         buf.p.LoggerNameOffset = offsetof(decltype(buf), name);
         ControlTraceA(g_etwSession, nullptr, &buf.p, EVENT_TRACE_CONTROL_STOP);
         g_etwSession = 0;
+        g_etwTrace = 0;
+        LogLine("Legacy ETW consumer open failed: err=%lu",
+                static_cast<unsigned long>(openError));
         return false;
     }
 
+    g_etwStopRequested.store(false, std::memory_order_release);
+    g_etwConsumerExited.store(false, std::memory_order_release);
+    g_etwConsumerExitCode.store(ERROR_SUCCESS, std::memory_order_relaxed);
+    g_etwLastEventTick.store(0, std::memory_order_release);
     g_etwRunning.store(true);
+    if (!g_frameTelemetry.StartLegacy()) {
+        g_etwRunning.store(false);
+        CloseTrace(g_etwTrace);
+        g_etwTrace = 0;
+        ZeroMemory(&buf, sizeof(buf));
+        buf.p.Wnode.BufferSize = sizeof(buf);
+        buf.p.LoggerNameOffset = offsetof(decltype(buf), name);
+        ControlTraceA(g_etwSession, ETW_SESSION_NAME, &buf.p,
+                      EVENT_TRACE_CONTROL_STOP);
+        g_etwSession = 0;
+        LogLine("Legacy ETW frame provider failed to start");
+        return false;
+    }
     try {
         g_etwThread = std::thread([]() {
             TRACEHANDLE h = g_etwTrace;
-            ProcessTrace(&h, 1, nullptr, nullptr);
+            const ULONG processResult = ProcessTrace(&h, 1, nullptr, nullptr);
+            g_etwConsumerExitCode.store(processResult,
+                                        std::memory_order_relaxed);
+            if (!g_etwStopRequested.load(std::memory_order_acquire)) {
+                g_etwConsumerExited.store(true, std::memory_order_release);
+                g_etwRunning.store(false, std::memory_order_release);
+            }
         });
     } catch (...) {
         g_etwRunning.store(false);
+        g_frameTelemetry.StopLegacy();
         CloseTrace(g_etwTrace);
         g_etwTrace = 0;
         ZeroMemory(&buf, sizeof(buf));
@@ -7955,37 +8320,167 @@ static bool StartEtwSession()
         return false;
     }
 
+    g_etwLastHealthCheckTick = GetTickCount64();
+    LogLine("Legacy ETW session started: session=%llu dxgkrnl=%d",
+            static_cast<unsigned long long>(g_etwSession),
+            enableLegacyDxgKrnl ? 1 : 0);
     return true;
 }
 
 static void StopEtwSession()
 {
-    if (!g_etwRunning.load()) return;
-    g_etwRunning.store(false);
+    const bool hadSession = g_etwSession != 0;
+    const bool hadTrace = g_etwTrace != 0 &&
+                          g_etwTrace != (TRACEHANDLE)INVALID_HANDLE_VALUE;
+    const bool hadThread = g_etwThread.joinable();
+    g_etwStopRequested.store(true, std::memory_order_release);
+    g_etwRunning.store(false, std::memory_order_release);
 
-    if (g_etwTrace != 0 && g_etwTrace != (TRACEHANDLE)INVALID_HANDLE_VALUE) {
+    if (hadTrace) {
         CloseTrace(g_etwTrace);
         g_etwTrace = 0;
     }
+
+    if (hadSession) {
+        struct { EVENT_TRACE_PROPERTIES p; char name[256]; } buf;
+        ZeroMemory(&buf, sizeof(buf));
+        buf.p.Wnode.BufferSize = sizeof(buf);
+        buf.p.LoggerNameOffset = offsetof(decltype(buf), name);
+        ControlTraceA(g_etwSession, ETW_SESSION_NAME, &buf.p,
+                      EVENT_TRACE_CONTROL_STOP);
+    }
+    g_etwSession = 0;
     if (g_etwThread.joinable())
         g_etwThread.join();
+
+    g_frameTelemetry.StopLegacy();
+    g_autoGameFps.store(0.0f);
+    g_autoTargetPid.store(0);
+    g_autoGameFpsSampleTick.store(0, std::memory_order_release);
+    g_etwLastEventTick.store(0, std::memory_order_release);
+    g_etwConsumerExited.store(false, std::memory_order_release);
+    g_etwConsumerExitCode.store(ERROR_SUCCESS, std::memory_order_relaxed);
+    g_etwStopRequested.store(false, std::memory_order_release);
+    g_etwRecoveryPending = false;
+    g_etwRecoveryReadyTick = 0;
+    g_etwRecoveryReason[0] = '\0';
+    if (hadSession || hadTrace || hadThread)
+        LogLine("Legacy ETW session stopped");
+}
+
+static bool IsEtwSessionUnhealthy(bool running, bool consumerExited,
+                                  bool hasSession,
+                                  ULONG sessionQueryResult) noexcept
+{
+    return consumerExited || !running || !hasSession ||
+           sessionQueryResult != ERROR_SUCCESS;
+}
+
+static bool IsEtwRecoveryReady(ULONGLONG now, bool pending,
+                               ULONGLONG readyTick,
+                               ULONGLONG lastRecoveryTick) noexcept
+{
+    if (!pending || (readyTick != 0 && now < readyTick))
+        return false;
+    return lastRecoveryTick == 0 || now < lastRecoveryTick ||
+           now - lastRecoveryTick >= kEtwRecoveryCooldownMs;
+}
+
+static ULONG QueryEtwSessionStatus()
+{
+    if (g_etwSession == 0)
+        return ERROR_INVALID_HANDLE;
 
     struct { EVENT_TRACE_PROPERTIES p; char name[256]; } buf;
     ZeroMemory(&buf, sizeof(buf));
     buf.p.Wnode.BufferSize = sizeof(buf);
     buf.p.LoggerNameOffset = offsetof(decltype(buf), name);
-    ControlTraceA(g_etwSession, ETW_SESSION_NAME, &buf.p, EVENT_TRACE_CONTROL_STOP);
-    g_etwSession = 0;
+    return ControlTraceA(g_etwSession, ETW_SESSION_NAME, &buf.p,
+                         EVENT_TRACE_CONTROL_QUERY);
+}
 
-    g_gameFps.store(0.0f);
-    g_gameFpsSampleTick.store(0);
-    g_frameTimeOnePercentLowFps.store(0.0f);
-    g_frameTimeSampleCount.store(0);
-    g_frameTimeStatsProcessId.store(0);
-    g_frameTimeResetGeneration.fetch_add(1, std::memory_order_release);
-    g_autoGameFps.store(0.0f);
-    g_autoTargetPid.store(0);
-    g_autoGameFpsSampleTick.store(0, std::memory_order_release);
+static void ScheduleEtwSessionRecovery(const char* reason,
+                                       ULONGLONG delayMs)
+{
+    const ULONGLONG now = GetTickCount64();
+    const bool wasPending = g_etwRecoveryPending;
+    g_etwRecoveryPending = true;
+    g_etwRecoveryReadyTick = now + delayMs;
+    snprintf(g_etwRecoveryReason, sizeof(g_etwRecoveryReason), "%s",
+             reason && reason[0] ? reason : "unknown ETW failure");
+    if (!wasPending) {
+        LogLine("Legacy ETW recovery scheduled: delay=%llu ms reason=%s",
+                static_cast<unsigned long long>(delayMs),
+                g_etwRecoveryReason);
+    }
+}
+
+static void MonitorAndRecoverEtwSession()
+{
+    if (g_Mode != MODE_OVERLAY)
+        return;
+
+    const ULONGLONG now = GetTickCount64();
+    if (g_etwConsumerExited.exchange(false, std::memory_order_acq_rel)) {
+        const ULONG exitCode =
+            g_etwConsumerExitCode.load(std::memory_order_relaxed);
+        char reason[160] = {};
+        snprintf(reason, sizeof(reason),
+                 "consumer exited unexpectedly (err=%lu)",
+                 static_cast<unsigned long>(exitCode));
+        ScheduleEtwSessionRecovery(reason, 0);
+    }
+
+    if (!g_etwRecoveryPending &&
+        (g_etwLastHealthCheckTick == 0 || now < g_etwLastHealthCheckTick ||
+         now - g_etwLastHealthCheckTick >= kEtwHealthCheckIntervalMs)) {
+        g_etwLastHealthCheckTick = now;
+        const ULONG queryResult = QueryEtwSessionStatus();
+        if (IsEtwSessionUnhealthy(
+                g_etwRunning.load(std::memory_order_acquire),
+                false, g_etwSession != 0, queryResult)) {
+            char reason[160] = {};
+            const ULONGLONG lastEventTick =
+                g_etwLastEventTick.load(std::memory_order_acquire);
+            const ULONGLONG lastEventAge = lastEventTick != 0 && now >= lastEventTick
+                ? now - lastEventTick : 0;
+            snprintf(reason, sizeof(reason),
+                     "session health check failed (err=%lu lastEventAge=%llu ms)",
+                     static_cast<unsigned long>(queryResult),
+                     static_cast<unsigned long long>(lastEventAge));
+            ScheduleEtwSessionRecovery(reason, 0);
+        }
+    }
+
+    if (!IsEtwRecoveryReady(now, g_etwRecoveryPending,
+                            g_etwRecoveryReadyTick,
+                            g_etwLastRecoveryTick)) {
+        if (g_etwRecoveryPending && g_etwLastRecoveryTick != 0 &&
+            now >= g_etwRecoveryReadyTick && now >= g_etwLastRecoveryTick &&
+            now - g_etwLastRecoveryTick < kEtwRecoveryCooldownMs) {
+            g_etwRecoveryReadyTick =
+                g_etwLastRecoveryTick + kEtwRecoveryCooldownMs;
+        }
+        return;
+    }
+
+    char reason[sizeof(g_etwRecoveryReason)] = {};
+    snprintf(reason, sizeof(reason), "%s",
+             g_etwRecoveryReason[0] ? g_etwRecoveryReason : "health recovery");
+    g_etwRecoveryPending = false;
+    g_etwRecoveryReadyTick = 0;
+    g_etwRecoveryReason[0] = '\0';
+    LogLine("Legacy ETW recovery started: reason=%s", reason);
+    StopEtwSession();
+    g_etwAvailable = StartEtwSession();
+    g_etwLastRecoveryTick = GetTickCount64();
+    g_etwLastHealthCheckTick = g_etwLastRecoveryTick;
+    if (g_etwAvailable) {
+        LogLine("Legacy ETW recovery completed");
+    } else {
+        ScheduleEtwSessionRecovery("restart failed; retrying",
+                                   kEtwFailedStartRetryMs);
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -8011,7 +8506,8 @@ static float GetCpuUsage()
     return total ? (1.0f - (float)di / (float)total) * 100.0f : 0.0f;
 }
 
-static float UpdateRollingAverageFps(float fps, DWORD targetPid)
+static float UpdateRollingAverageFps(float fps, DWORD targetPid,
+                                     int frameSourceKey)
 {
     static constexpr size_t kSampleCount = 60;
     static float samples[kSampleCount] = {};
@@ -8019,13 +8515,16 @@ static float UpdateRollingAverageFps(float fps, DWORD targetPid)
     static size_t next = 0;
     static float sum = 0.0f;
     static DWORD trackedPid = 0;
+    static int trackedFrameSourceKey = -1;
     static ULONGLONG lastSampleTick = 0;
 
-    if (targetPid == 0 || targetPid != trackedPid) {
+    if (targetPid == 0 || targetPid != trackedPid ||
+        frameSourceKey != trackedFrameSourceKey) {
         count = 0;
         next = 0;
         sum = 0.0f;
         trackedPid = targetPid;
+        trackedFrameSourceKey = frameSourceKey;
         lastSampleTick = 0;
     }
     if (targetPid == 0)
@@ -8049,15 +8548,18 @@ static float UpdateRollingAverageFps(float fps, DWORD targetPid)
 
 static ImVec4 FpsTierColor(float fps)
 {
+    if (!std::isfinite(fps) || fps <= 0.0f)
+        return SettingsUi::MutedColor();
     const float good = g_Config.customFpsColors
         ? static_cast<float>(g_Config.fpsGoodThreshold) : 60.0f;
     const float warning = g_Config.customFpsColors
         ? static_cast<float>(g_Config.fpsWarningThreshold) : 30.0f;
+    const auto colors = SettingsUi::OverlayColors(g_Config.overlayColorScheme);
     if (fps >= good)
-        return ImVec4(.18f, .94f, .45f, 1.0f);
+        return colors.normal;
     if (fps >= warning)
-        return ImVec4(1.0f, .85f, .15f, 1.0f);
-    return ImVec4(1.0f, .25f, .25f, 1.0f);
+        return colors.warning;
+    return colors.critical;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -8265,31 +8767,7 @@ static void RebuildUiForDpi(HWND hwnd)
 // ═══════════════════════════════════════════════════════════════════════════
 void ApplyStyle()
 {
-    ImGui::StyleColorsDark();
-    ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = 10; s.FrameRounding = 6; s.GrabRounding = 6; s.TabRounding = 6;
-    s.WindowBorderSize = 1; s.FrameBorderSize = 0;
-    s.WindowPadding = ImVec2(14, 10);
-    s.FramePadding  = ImVec2(8, 5);
-    s.ItemSpacing   = ImVec2(10, 8);
-    s.ScaleAllSizes(g_dpiScale);
-
-    ImVec4* c = s.Colors;
-    c[ImGuiCol_WindowBg]         = ImVec4(0.012f,0.020f,0.048f,1);
-    c[ImGuiCol_Border]           = ImVec4(0.08f,0.55f,0.82f,0.55f);
-    c[ImGuiCol_FrameBg]          = ImVec4(0.04f,0.07f,0.13f,1);
-    c[ImGuiCol_FrameBgHovered]   = ImVec4(0.05f,0.15f,0.24f,1);
-    c[ImGuiCol_FrameBgActive]    = ImVec4(0.08f,0.21f,0.32f,1);
-    c[ImGuiCol_CheckMark]        = ImVec4(0.10f,0.92f,1.00f,1);
-    c[ImGuiCol_SliderGrab]       = ImVec4(0.08f,0.76f,1.00f,1);
-    c[ImGuiCol_SliderGrabActive] = ImVec4(0.58f,0.38f,1.00f,1);
-    c[ImGuiCol_Button]           = ImVec4(0.04f,0.10f,0.18f,1);
-    c[ImGuiCol_ButtonHovered]    = ImVec4(0.06f,0.21f,0.33f,1);
-    c[ImGuiCol_ButtonActive]     = ImVec4(0.19f,0.12f,0.42f,1);
-    c[ImGuiCol_Header]           = ImVec4(0.04f,0.15f,0.25f,1);
-    c[ImGuiCol_HeaderHovered]    = ImVec4(0.05f,0.26f,0.40f,1);
-    c[ImGuiCol_HeaderActive]     = ImVec4(0.24f,0.13f,0.50f,1);
-    c[ImGuiCol_Separator]        = ImVec4(0.08f,0.48f,0.72f,0.75f);
+    SettingsUi::ApplyModernTheme(ImGui::GetStyle(), g_dpiScale);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -8433,6 +8911,7 @@ static bool RecoverD3DDevice()
     if (g_D3DRecoveryRetryTick != 0 && now < g_D3DRecoveryRetryTick)
         return false;
 
+    ReleaseHeaderIconTextures();
     if (g_ImGuiDx11Initialized) {
         ImGui_ImplDX11_Shutdown();
         g_ImGuiDx11Initialized = false;
@@ -8453,6 +8932,104 @@ static bool RecoverD3DDevice()
     g_D3DRecoveryRetryTick = 0;
     LogLine("DirectX recovery completed");
     return true;
+}
+
+static void SetOverlayVisibility(bool visible, const char* source)
+{
+    if (g_OvlVisible != visible) {
+        g_OvlVisible = visible;
+        LogLine("Overlay visibility changed: enabled=%d source=%s",
+                visible ? 1 : 0, source);
+    }
+}
+
+static void ScheduleOverlayDisplayRefresh(ULONGLONG delayMs, const char* reason)
+{
+    g_OverlayDisplayRefreshTick = GetTickCount64() + delayMs;
+    g_OverlayDisplayRefreshReason = reason;
+}
+
+static void ApplyOverlayDisplayRefresh(HWND window)
+{
+    const BOOL layered = SetLayeredWindowAttributes(window, RGB(0, 0, 0), 255, LWA_ALPHA);
+    const MARGINS margins = { -1 };
+    const HRESULT composition = DwmExtendFrameIntoClientArea(window, &margins);
+    LogLine("Overlay composition refreshed: layered=%d dwm=0x%08lX",
+            layered != FALSE, static_cast<unsigned long>(composition));
+}
+
+static bool RefreshOverlayRenderingIfDue()
+{
+    const ULONGLONG now = GetTickCount64();
+    if (!g_OverlayDisplayRefreshReason || now < g_OverlayDisplayRefreshTick)
+        return false;
+
+    ApplyOverlayDisplayRefresh(g_hwnd);
+    RequestD3DRecovery(S_OK, g_OverlayDisplayRefreshReason);
+    g_OverlayDisplayRefreshReason = nullptr;
+    g_LastOverlayDisplayRefreshTick = now;
+    return true;
+}
+
+static ImVec2 FitOverlayPanel(ImVec2 pos, ImVec2 size, const RECT& work)
+{
+    if (IsRectEmpty(&work))
+        return pos;
+    const float left = static_cast<float>(work.left);
+    const float top = static_cast<float>(work.top);
+    pos.x = std::clamp(pos.x, left, std::max<float>(left, static_cast<float>(work.right) - size.x));
+    pos.y = std::clamp(pos.y, top, std::max<float>(top, static_cast<float>(work.bottom) - size.y));
+    return pos;
+}
+
+static bool OverlayContainsScreenPoint(HWND window, POINT screenPoint)
+{
+    return ScreenToClient(window, &screenPoint) && PtInRect(&g_overlayBounds, screenPoint);
+}
+
+struct OverlayDrag {
+    bool active = false;
+    bool moved = false;
+    POINT cursorOrigin{};
+    ImVec2 panelOrigin{};
+};
+
+// Keep the grab point fixed even when the live metrics change the panel width.
+static bool UpdateOverlayDrag(OverlayDrag& drag, POINT cursor, ImVec2& panel,
+                              bool pressedOnPanel, bool down, float threshold)
+{
+    if (pressedOnPanel && down)
+        drag = {true, false, cursor, panel};
+    if (!drag.active)
+        return false;
+    const float dx = static_cast<float>(cursor.x - drag.cursorOrigin.x);
+    const float dy = static_cast<float>(cursor.y - drag.cursorOrigin.y);
+    drag.moved |= dx * dx + dy * dy >= threshold * threshold;
+    if (drag.moved)
+        panel = ImVec2(drag.panelOrigin.x + dx, drag.panelOrigin.y + dy);
+    if (down)
+        return false;
+    const bool commit = drag.moved && (dx != 0.f || dy != 0.f);
+    drag = {};
+    return commit;
+}
+
+static OverlayDrag g_overlayDrag;
+
+static bool SyncOverlayWindowVisibility(HWND window, bool shouldShow)
+{
+    const bool visible = IsWindowVisible(window) != FALSE;
+    if (!shouldShow) {
+        if (visible)
+            ShowWindow(window, SW_HIDE);
+        return false;
+    }
+    if (visible && !IsIconic(window))
+        return false;
+
+    // SW_SHOWNA leaves a minimized window minimized. Restore without taking focus.
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    return IsWindowVisible(window) && !IsIconic(window);
 }
 
 // Toggle click-through mode on the overlay window
@@ -8753,7 +9330,7 @@ static void UpdateOverlayHostWindow(bool gameMonitor, HWND foreground,
     // A borderless Vulkan host can replace its top-level HWND without moving to
     // another monitor. Pulse the topmost state once for the new HWND so DWM
     // recomposes the external overlay above the replacement presentation window.
-    if (targetWindowChanged) {
+    if (targetWindowChanged || force) {
         if (!SetWindowPos(g_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
                               SWP_NOOWNERZORDER)) {
@@ -8908,6 +9485,11 @@ void SwitchToOverlay()
     const int w = wa.right - wa.left;
     const int h = wa.bottom - wa.top;
     
+#if defined(FPSOVERLAY_UI_QA)
+    // Exercise the real host-creation failure and retry paths until the tray exits.
+    if (strstr(GetCommandLineA(), "--qa-host-retry") != nullptr)
+        UnregisterClassA("FPSOverlay", g_hInstance);
+#endif
     // Always start click-through - we toggle it when CTRL is held
     DWORD exStyle = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT |
                     WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
@@ -8967,17 +9549,24 @@ void SwitchToConfig()
         WS_OVERLAPPEDWINDOW,
         configRect.left, configRect.top, cfgW, ch,
         nullptr, nullptr, g_hInstance, nullptr);
-    if (g_hwnd)
-        PublishCommandTargetWindow(g_hwnd);
+    if (!g_hwnd) {
+        const DWORD createError = GetLastError();
+        LogLine("SwitchToConfig failed: CreateWindowEx err=%lu",
+                static_cast<unsigned long>(createError));
+        g_Mode = MODE_OVERLAY;
+        g_OverlayHostRecoveryPending = true;
+        g_OverlayHostRecoveryRetryTick = 0;
+        AddTrayIcon();
+        return;
+    }
+    PublishCommandTargetWindow(g_hwnd);
     ApplyConfigWindowChrome(g_hwnd);
     SetWindowTextW(g_hwnd, L"FPSOverlay 设置中心");
 
-    if (!g_hwnd || !InitBackends()) {
-        LogLine("SwitchToConfig failed; returning to overlay recovery");
-        if (g_hwnd) {
-            PublishCommandTargetWindow(nullptr);
-            DestroyWindow(g_hwnd);
-        }
+    if (!InitBackends()) {
+        LogLine("SwitchToConfig failed: backend initialization");
+        PublishCommandTargetWindow(nullptr);
+        DestroyWindow(g_hwnd);
         g_hwnd = nullptr;
         g_Mode = MODE_OVERLAY;
         g_OverlayHostRecoveryPending = true;
@@ -9006,6 +9595,35 @@ static void Present(float r, float g, float b, float a)
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     // Disable VSync while dragging for instant response (reduces ~16ms latency per frame)
     const HRESULT presentResult = g_pSwapChain->Present(g_isDragging ? 0 : 1, 0);
+    if (g_Mode == MODE_OVERLAY) {
+        g_LastOverlayPresentResult = presentResult;
+        if (presentResult == DXGI_STATUS_OCCLUDED) {
+            const ULONGLONG now = GetTickCount64();
+            if (g_OverlayOccludedSince == 0) {
+                g_OverlayOccludedSince = now;
+                LogLine("Overlay presentation occluded: hwnd=%p iconic=%d visible=%d",
+                        g_hwnd, IsIconic(g_hwnd), IsWindowVisible(g_hwnd));
+            }
+            if (!g_OverlayOcclusionRecoveryAttempted &&
+                now - g_OverlayOccludedSince >= 2000) {
+                g_OverlayOcclusionRecoveryAttempted = true;
+                ScheduleOverlayDisplayRefresh(0, "overlay presentation stayed occluded");
+            }
+        } else if (presentResult == S_OK) {
+            g_LastOverlaySuccessfulPresentTick = GetTickCount64();
+            if (g_OverlayOccludedSince != 0)
+                LogLine("Overlay presentation resumed");
+            g_OverlayOccludedSince = 0;
+            g_OverlayOcclusionRecoveryAttempted = false;
+        } else if (presentResult == DXGI_STATUS_MODE_CHANGED) {
+            const ULONGLONG now = GetTickCount64();
+            if (!g_OverlayDisplayRefreshReason &&
+                (g_LastOverlayDisplayRefreshTick == 0 ||
+                 now - g_LastOverlayDisplayRefreshTick >= 5000)) {
+                ScheduleOverlayDisplayRefresh(500, "DXGI display mode change");
+            }
+        }
+    }
     if (FAILED(presentResult)) {
         RequestD3DRecovery(
             presentResult,
@@ -9060,9 +9678,7 @@ static void CompleteSettingsOpenTrace()
 
 static ImVec4 ColorByLoad(float v, float warn = 70, float crit = 90)
 {
-    if (v > crit) return ImVec4(1,.3f,.3f,1);
-    if (v > warn) return ImVec4(1,.85f,.15f,1);
-    return ImVec4(.70f,.70f,.75f,1);
+    return SettingsUi::LoadTone(v, warn, crit, g_Config.overlayColorScheme);
 }
 
 // Word-wrap tooltip text so it fits narrow settings windows
@@ -9217,7 +9833,7 @@ static bool DrawWindowsStartupToggle()
     bool changed = false;
     bool requested = g_Config.startWithWindows;
     ImGui::BeginDisabled(!g_isAdmin);
-    if (ImGui::Checkbox("随 Windows 登录自动启动", &requested)) {
+    if (SettingsUi::CheckboxRow("随 Windows 登录自动启动", &requested)) {
         const bool applied = SetAutoLaunchTaskEnabled(requested);
         const bool actual = IsAutoLaunchTaskEnabled();
         if (applied && actual == requested) {
@@ -9331,6 +9947,8 @@ enum SettingsPageId {
 };
 
 static int g_settingsPage = SETTINGS_HOME;
+static char g_settingsSearch[128] = {};
+static_assert(SETTINGS_GAME_REPORT + 1 == static_cast<int>(SettingsExperience::Pages.size()));
 
 static const char* SettingsPageTitle(int page)
 {
@@ -9351,7 +9969,7 @@ static const char* SettingsPageDescription(int page)
     switch (page) {
     case SETTINGS_MONITOR:  return "管理 FPS、CPU、GPU、内存、存储和网络指标";
     case SETTINGS_OVERLAY:  return "调整覆盖层布局、位置、缩放、透明度和刷新频率";
-    case SETTINGS_DESKTOP:  return "仅在桌面环境显示监测，前台应用占满屏幕时自动隐藏";
+    case SETTINGS_DESKTOP:  return "管理桌面、普通应用和视频全屏时的监测显示";
     case SETTINGS_CONTROL:  return "配置快捷键、Windows 自启动和程序启动行为";
     case SETTINGS_HARDWARE: return "查看传感器状态、选择 GPU 并导出诊断信息";
     case SETTINGS_FEATURES: return "配置温度、低帧率、自动显示和整机功耗功能";
@@ -9380,8 +9998,10 @@ static bool DrawSettingsNavItem(const char* label, const char* hint, int page)
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
     const float height = 40.0f * g_dpiScale;
-    const bool pressed = ImGui::InvisibleButton("##nav", ImVec2(width, height));
+    const bool pressed = ImGui::InvisibleButton("##nav", ImVec2(width, height),
+                                                ImGuiButtonFlags_EnableNav);
     const bool hovered = ImGui::IsItemHovered();
+    const bool focused = ImGui::IsItemFocused();
     const bool selected = g_settingsPage == page;
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -9396,6 +10016,10 @@ static bool DrawSettingsNavItem(const char* label, const char* hint, int page)
             pos, ImVec2(pos.x + 3.0f * g_dpiScale, pos.y + height),
             IM_COL32(13, 156, 235, 255), 1.0f * g_dpiScale);
     }
+    if (focused)
+        dl->AddRect(pos, ImVec2(pos.x + width, pos.y + height),
+                    ImGui::ColorConvertFloat4ToU32(SettingsUi::Accent()),
+                    2.0f * g_dpiScale);
 
     const float codeSize = 20.0f * g_dpiScale;
     const ImVec2 codeMin(pos.x + 9.0f * g_dpiScale,
@@ -9447,14 +10071,15 @@ static const char* CurrentLayoutName()
 static void DrawSettingsStatusRail()
 {
     const bool overlayActive = g_Mode == MODE_OVERLAY && g_OvlVisible;
-    const bool sensorsReady =
-        g_lhwmInitFinished.load(std::memory_order_acquire) && g_lhwmAvailable;
+    const bool sensorsInitialized = g_lhwmInitFinished.load(std::memory_order_acquire);
+    const bool sensorsReady = sensorsInitialized && g_lhwmAvailable;
     const bool sensorsStale = g_FeatureContext.hardwareSensorDataStale;
     const bool powerReady = g_FeatureContext.hasEstimatedSystemPower;
     const PowerRecoveryStatus recoveryStatus =
         g_PowerRecoveryStatus.load(std::memory_order_acquire);
-    const char* sensorState = sensorsReady ? "在线" : "初始化";
-    const char* sensorHint = sensorsReady ? "数据可用" : "等待硬件层";
+    const char* sensorState = sensorsReady ? "在线" : (sensorsInitialized ? "不可用" : "初始化");
+    const char* sensorHint = sensorsReady ? "数据可用" :
+        (sensorsInitialized ? "可重新扫描传感器" : "等待硬件层");
     if (recoveryStatus == PowerRecoveryStatus::Recovering) {
         sensorState = "正在恢复";
         sensorHint = "等待新传感器快照";
@@ -9479,14 +10104,13 @@ static void DrawSettingsStatusRail()
     const float available = ImGui::GetContentRegionAvail().x;
     const int columns = available > 840.0f * g_dpiScale ? 4 :
                         (available > 430.0f * g_dpiScale ? 2 : 1);
-    const int rows = (4 + columns - 1) / columns;
-    const float stripHeight = rows * 64.0f * g_dpiScale + 2.0f;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, SettingsUi::Surface1());
     ImGui::PushStyleColor(ImGuiCol_Border, SettingsUi::Hairline());
-    ImGui::BeginChild("##status_strip", ImVec2(0.0f, stripHeight),
-                      ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+    ImGui::BeginChild("##status_strip", ImVec2(0.0f, 0.0f),
+                      ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding |
+                          ImGuiChildFlags_AutoResizeY,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     const ImVec2 stripPos = ImGui::GetWindowPos();
     ImGui::GetWindowDrawList()->AddRectFilled(
@@ -9561,8 +10185,11 @@ static void DrawSettingsHome(bool& changed)
             ImGui::ProgressBar(std::clamp(g_FeatureContext.cpuUsage / 100.0f, 0.0f, 1.0f),
                                ImVec2(-1.0f, 0.0f));
             SettingsUi::Muted("GPU 使用率");
-            ImGui::ProgressBar(std::clamp(g_FeatureContext.gpuUsage / 100.0f, 0.0f, 1.0f),
-                               ImVec2(-1.0f, 0.0f));
+            if (g_FeatureContext.hasGpuUsage)
+                ImGui::ProgressBar(std::clamp(g_FeatureContext.gpuUsage / 100.0f, 0.0f, 1.0f),
+                                   ImVec2(-1.0f, 0.0f));
+            else
+                SettingsUi::Muted("N/A");
         }
         SettingsUi::EndCard();
 
@@ -9591,10 +10218,10 @@ static void DrawSettingsHome(bool& changed)
         if (SettingsUi::BeginCard("##home_quick", "快捷控制",
                                   "常用启动与显示选项")) {
             changed |= DrawWindowsStartupToggle();
-            changed |= ImGui::Checkbox("启动后直接显示覆盖层", &g_Config.autoStart);
-            changed |= ImGui::Checkbox("显示 FPS", &g_Config.showFPS);
-            changed |= ImGui::Checkbox("显示下载速度", &g_Config.showNetworkDownload);
-            changed |= ImGui::Checkbox("显示上传速度", &g_Config.showNetworkUpload);
+            changed |= SettingsUi::CheckboxRow("启动后直接显示覆盖层", &g_Config.autoStart);
+            changed |= SettingsUi::CheckboxRow("显示 FPS", &g_Config.showFPS);
+            changed |= SettingsUi::CheckboxRow("显示下载速度", &g_Config.showNetworkDownload);
+            changed |= SettingsUi::CheckboxRow("显示上传速度", &g_Config.showNetworkUpload);
         }
         SettingsUi::EndCard();
 
@@ -9619,27 +10246,23 @@ static void DrawSettingsMonitor(bool& changed)
                           ImGuiTableFlags_SizingStretchSame)) {
         ImGui::TableNextColumn();
         if (SettingsUi::BeginCard("##basic_metrics", "基础信息", "帧率、程序和时间")) {
-            changed |= ImGui::Checkbox("FPS 计数器", &g_Config.showFPS);
+            changed |= SettingsUi::CheckboxRow("FPS 计数器", &g_Config.showFPS);
             if (g_Config.showFPS) {
-                changed |= ImGui::Checkbox("使用最近 60 秒平均 FPS", &g_Config.useAverageFPS);
-                changed |= ImGui::Checkbox("自定义 FPS 颜色阈值", &g_Config.customFpsColors);
+                changed |= SettingsUi::CheckboxRow("使用最近 60 秒平均 FPS", &g_Config.useAverageFPS);
+                changed |= SettingsUi::CheckboxRow("自定义 FPS 颜色阈值", &g_Config.customFpsColors);
                 ImGui::BeginDisabled(!g_Config.customFpsColors);
-                SettingsUi::Muted("红色上限");
-                ImGui::SetNextItemWidth(-1.0f);
-                changed |= ImGui::SliderInt("##fps_warning_threshold",
+                changed |= SettingsUi::SliderIntRow("红色上限", "##fps_warning_threshold",
                                             &g_Config.fpsWarningThreshold,
                                             15, g_Config.fpsGoodThreshold - 1, "%d FPS");
-                SettingsUi::Muted("绿色起点");
-                ImGui::SetNextItemWidth(-1.0f);
-                changed |= ImGui::SliderInt("##fps_good_threshold",
+                changed |= SettingsUi::SliderIntRow("绿色起点", "##fps_good_threshold",
                                             &g_Config.fpsGoodThreshold,
                                             g_Config.fpsWarningThreshold + 1, 240, "%d FPS");
                 ImGui::EndDisabled();
             }
-            changed |= ImGui::Checkbox("进程名称", &g_Config.showProcessName);
-            changed |= ImGui::Checkbox("本地时间", &g_Config.showTime);
+            changed |= SettingsUi::CheckboxRow("进程名称", &g_Config.showProcessName);
+            changed |= SettingsUi::CheckboxRow("本地时间", &g_Config.showTime);
             if (g_Config.showTime) {
-                changed |= ImGui::Checkbox("显示秒数", &g_Config.timeShowSeconds);
+                changed |= SettingsUi::CheckboxRow("显示秒数", &g_Config.timeShowSeconds);
                 const char* timeFormats[] = { "24 小时制", "12 小时制" };
                 SettingsUi::Muted("时间格式");
                 ImGui::SetNextItemWidth(-1.0f);
@@ -9650,41 +10273,41 @@ static void DrawSettingsMonitor(bool& changed)
 
         ImGui::TableNextColumn();
         if (SettingsUi::BeginCard("##cpu_metrics", "处理器", "CPU 实时指标")) {
-            changed |= ImGui::Checkbox("使用率##cpu", &g_Config.showCpuUsage);
-            changed |= ImGui::Checkbox("温度##cpu", &g_Config.showCpuTemp);
-            changed |= ImGui::Checkbox("功耗##cpu", &g_Config.showCpuPower);
-            changed |= ImGui::Checkbox("风扇转速##cpu", &g_Config.showCpuFan);
-            changed |= ImGui::Checkbox("核心频率##cpu", &g_Config.showCpuFreq);
+            changed |= SettingsUi::CheckboxRow("使用率##cpu", &g_Config.showCpuUsage);
+            changed |= SettingsUi::CheckboxRow("温度##cpu", &g_Config.showCpuTemp);
+            changed |= SettingsUi::CheckboxRow("功耗##cpu", &g_Config.showCpuPower);
+            changed |= SettingsUi::CheckboxRow("风扇转速##cpu", &g_Config.showCpuFan);
+            changed |= SettingsUi::CheckboxRow("核心频率##cpu", &g_Config.showCpuFreq);
         }
         SettingsUi::EndCard();
 
         ImGui::TableNextColumn();
         if (SettingsUi::BeginCard("##gpu_metrics", "图形处理器", "GPU 与散热指标")) {
-            changed |= ImGui::Checkbox("使用率##gpu", &g_Config.showGpuUsage);
-            changed |= ImGui::Checkbox("温度##gpu", &g_Config.showGpuTemp);
-            changed |= ImGui::Checkbox("功耗##gpu", &g_Config.showGpuPower);
-            changed |= ImGui::Checkbox("GPU 风扇", &g_Config.showGpuFan);
-            changed |= ImGui::Checkbox("系统风扇", &g_Config.showSystemFan);
-            changed |= ImGui::Checkbox("核心频率##gpu", &g_Config.showGpuCoreFreq);
-            changed |= ImGui::Checkbox("显存温度", &g_Config.showGpuMemTemp);
+            changed |= SettingsUi::CheckboxRow("使用率##gpu", &g_Config.showGpuUsage);
+            changed |= SettingsUi::CheckboxRow("温度##gpu", &g_Config.showGpuTemp);
+            changed |= SettingsUi::CheckboxRow("功耗##gpu", &g_Config.showGpuPower);
+            changed |= SettingsUi::CheckboxRow("GPU 风扇", &g_Config.showGpuFan);
+            changed |= SettingsUi::CheckboxRow("系统风扇", &g_Config.showSystemFan);
+            changed |= SettingsUi::CheckboxRow("核心频率##gpu", &g_Config.showGpuCoreFreq);
+            changed |= SettingsUi::CheckboxRow("显存温度", &g_Config.showGpuMemTemp);
         }
         SettingsUi::EndCard();
 
         ImGui::TableNextColumn();
         if (SettingsUi::BeginCard("##memory_metrics", "内存与存储", "容量、占用和温度")) {
-            changed |= ImGui::Checkbox("显存百分比", &g_Config.showVRAMPercent);
-            changed |= ImGui::Checkbox("显存已用 / 总量", &g_Config.showVRAMUsage);
-            changed |= ImGui::Checkbox("内存百分比", &g_Config.showRAMPercent);
-            changed |= ImGui::Checkbox("内存已用 / 总量", &g_Config.showRAMUsage);
-            changed |= ImGui::Checkbox("硬盘温度", &g_Config.showDiskTemp);
-            changed |= ImGui::Checkbox("内存条温度", &g_Config.showMemoryTemp);
+            changed |= SettingsUi::CheckboxRow("显存百分比", &g_Config.showVRAMPercent);
+            changed |= SettingsUi::CheckboxRow("显存已用 / 总量", &g_Config.showVRAMUsage);
+            changed |= SettingsUi::CheckboxRow("内存百分比", &g_Config.showRAMPercent);
+            changed |= SettingsUi::CheckboxRow("内存已用 / 总量", &g_Config.showRAMUsage);
+            changed |= SettingsUi::CheckboxRow("硬盘温度", &g_Config.showDiskTemp);
+            changed |= SettingsUi::CheckboxRow("内存条温度", &g_Config.showMemoryTemp);
         }
         SettingsUi::EndCard();
 
         ImGui::TableNextColumn();
         if (SettingsUi::BeginCard("##network_metrics", "网络", "下载与上传独立控制")) {
-            changed |= ImGui::Checkbox("下载速度", &g_Config.showNetworkDownload);
-            changed |= ImGui::Checkbox("上传速度", &g_Config.showNetworkUpload);
+            changed |= SettingsUi::CheckboxRow("下载速度", &g_Config.showNetworkDownload);
+            changed |= SettingsUi::CheckboxRow("上传速度", &g_Config.showNetworkUpload);
         }
         SettingsUi::EndCard();
         ImGui::EndTable();
@@ -9707,19 +10330,61 @@ static void DrawSettingsOverlay(bool& changed)
 
         ImGui::TableNextColumn();
         if (SettingsUi::BeginCard("##appearance", "显示效果")) {
-            SettingsUi::Muted("覆盖层缩放");
-            ImGui::SetNextItemWidth(-1.0f);
-            changed |= ImGui::SliderInt("##overlay_scale", &g_Config.overlayScale,
+            if (SettingsUi::BeginControlRow("数值配色")) {
+                if (ImGui::BeginCombo("##overlay_color_scheme",
+                                     SettingsUi::OverlaySchemeName(g_Config.overlayColorScheme),
+                                     ImGuiComboFlags_HeightLarge)) {
+                    for (int group = 0; group < 2; ++group) {
+                        ImGui::TextDisabled("%s", group == 0 ? "个性配色" : "经典配色");
+                        const int begin = group == 0 ? SettingsUi::FirstSignatureOverlayScheme : 0;
+                        const int end = group == 0 ? SettingsUi::OverlaySchemeCount :
+                                                    SettingsUi::FirstSignatureOverlayScheme;
+                        for (int scheme = begin; scheme < end; ++scheme) {
+                            const bool selected = g_Config.overlayColorScheme == scheme;
+                            if (ImGui::Selectable(SettingsUi::OverlaySchemeName(scheme), selected)) {
+                                g_Config.overlayColorScheme = scheme;
+                                changed = true;
+                            }
+                            if (selected && scheme >= SettingsUi::FirstSignatureOverlayScheme)
+                                ImGui::SetItemDefaultFocus();
+                        }
+                        if (group == 0) ImGui::Separator();
+                    }
+                    ImGui::EndCombo();
+                }
+                SettingsUi::EndControlRow();
+            }
+            const auto palette = SettingsUi::OverlayColors(g_Config.overlayColorScheme);
+            SettingsUi::MutedWrapped(SettingsUi::OverlaySchemeDescription(g_Config.overlayColorScheme));
+            ImGui::TextUnformatted("配色预览（示例）");
+            SettingsUi::DrawOverlaySchemePreview(g_Config.overlayColorScheme, g_dpiScale);
+            const float legendWidth = 17.0f * g_dpiScale + ImGui::CalcTextSize("危险").x +
+                                      2.0f * ImGui::GetStyle().CellPadding.x;
+            const int legendColumns = std::clamp(
+                static_cast<int>(ImGui::GetContentRegionAvail().x / legendWidth), 1, 5);
+            if (ImGui::BeginTable("##overlay_color_preview", legendColumns,
+                                  ImGuiTableFlags_SizingStretchSame)) {
+                const ImVec4 colors[] = {
+                    palette.normal, palette.warning, palette.critical, palette.power, palette.network
+                };
+                const char* labels[] = {"正常", "升高", "危险", "功耗", "网络"};
+                for (int i = 0; i < 5; ++i) {
+                    ImGui::TableNextColumn();
+                    ImGui::ColorButton(labels[i], colors[i],
+                                       ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
+                                       ImVec2(12.0f * g_dpiScale, 12.0f * g_dpiScale));
+                    ImGui::SameLine(0.0f, 5.0f * g_dpiScale);
+                    ImGui::TextColored(colors[i], "%s", labels[i]);
+                }
+                ImGui::EndTable();
+            }
+            changed |= SettingsUi::SliderIntRow("覆盖层缩放", "##overlay_scale", &g_Config.overlayScale,
                                         50, 200, "%d%%");
-            SettingsUi::Muted("背景不透明度");
-            ImGui::SetNextItemWidth(-1.0f);
-            changed |= ImGui::SliderInt("##overlay_opacity", &g_Config.opacity,
+            changed |= SettingsUi::SliderIntRow("背景不透明度", "##overlay_opacity", &g_Config.opacity,
                                         30, 100, "%d%%");
-            SettingsUi::Muted("刷新时间");
-            ImGui::SetNextItemWidth(-1.0f);
-            changed |= ImGui::SliderInt("##overlay_refresh", &g_Config.refreshMs,
+            changed |= SettingsUi::SliderIntRow("刷新时间", "##overlay_refresh", &g_Config.refreshMs,
                                         250, 5000, "%d ms");
-            changed |= ImGui::Checkbox("拖动时吸附屏幕边缘", &g_Config.monitorSnap);
+            changed |= SettingsUi::CheckboxRow("拖动时吸附屏幕边缘", &g_Config.monitorSnap);
         }
         SettingsUi::EndCard();
 
@@ -9893,7 +10558,7 @@ static void DrawSettingsControl(bool& changed)
 
     if (SettingsUi::BeginCard("##startup", "启动行为")) {
         changed |= DrawWindowsStartupToggle();
-        changed |= ImGui::Checkbox("启动后直接显示覆盖层", &g_Config.autoStart);
+        changed |= SettingsUi::CheckboxRow("启动后直接显示覆盖层", &g_Config.autoStart);
         SettingsUi::Muted("系统自启动与程序启动后的显示模式相互独立。");
     }
     SettingsUi::EndCard();
@@ -9901,13 +10566,32 @@ static void DrawSettingsControl(bool& changed)
 
 static void DrawSettingsDesktop(bool& changed)
 {
+    if (SettingsUi::BeginCard("##brimdeck_companion", "BrimDeck 灵动岛")) {
+        SettingsUi::MutedWrapped("打开独立灵动岛，音乐、AI 用量和窗口设置由 BrimDeck 管理。"
+            "监控页可读取 FPSOverlay 的帧率、温度和功耗；两个程序可以分别关闭。");
+        if (ImGui::Button("打开或设置 BrimDeck", ImVec2(-1.0f, 0.0f))) {
+#if defined(FPSOVERLAY_UI_QA)
+            MessageBoxW(g_hwnd, L"界面测试不会启动 BrimDeck。", L"FPSOverlay UI QA", MB_OK);
+#else
+            const auto path = std::filesystem::path(g_executablePathWide).parent_path() /
+                              L"BrimDeck" / L"BrimDeck.exe";
+            const HRESULT result = BrimDeckLauncher::Open(path);
+            if (FAILED(result)) {
+                LogLine("BrimDeck launch failed: HRESULT=0x%08lX", static_cast<unsigned long>(result));
+                MessageBoxW(g_hwnd, L"无法打开 BrimDeck。请确认组件完整，且 Windows 桌面外壳正在运行。",
+                            L"FPSOverlay", MB_OK | MB_ICONWARNING);
+            }
+#endif
+        }
+    }
+    SettingsUi::EndCard();
     if (SettingsUi::BeginCard("##desktop_only", "仅桌面显示监测",
                               "桌面专用显示模式")) {
-        changed |= ImGui::Checkbox("启用仅桌面显示", &g_Config.desktopOnlyMode);
+        changed |= SettingsUi::CheckboxRow("启用仅桌面显示", &g_Config.desktopOnlyMode);
         SettingsUi::MutedWrapped(
             "开启后，明确的普通应用最大化或全屏时临时隐藏 Overlay；"
             "检测到游戏时优先保持显示，返回桌面后按原来的手动显示状态恢复。");
-        changed |= ImGui::Checkbox("视频全屏时隐藏监测",
+        changed |= SettingsUi::CheckboxRow("视频全屏时隐藏监测",
                                    &g_Config.videoFullscreenDetectionEnabled);
         SettingsUi::MutedWrapped(
             "开启后，仅在浏览器、播放器或 B 站客户端正在播放并进入视频全屏时"
@@ -10003,7 +10687,7 @@ static void DrawSettingsHardware(bool& changed)
         } else if (!g_lhwmAvailable.load(std::memory_order_acquire)) {
             SettingsUi::Status("频率传感器：", "不可用", false);
         } else {
-            changed |= ImGui::Checkbox("显示 CPU 频率", &g_Config.showCpuFreq);
+            changed |= SettingsUi::CheckboxRow("显示 CPU 频率", &g_Config.showCpuFreq);
             const char* cpuPreview = "选择 CPU 频率传感器";
             for (const auto& option : cpuClockOptionsSnapshot) {
                 if (strcmp(g_Config.cpuFreqPath, option.second.c_str()) == 0) {
@@ -10026,7 +10710,7 @@ static void DrawSettingsHardware(bool& changed)
                 ImGui::EndCombo();
             }
 
-            changed |= ImGui::Checkbox("显示 GPU 核心频率", &g_Config.showGpuCoreFreq);
+            changed |= SettingsUi::CheckboxRow("显示 GPU 核心频率", &g_Config.showGpuCoreFreq);
             if (!gpuSnapshot.empty() && selectedGpuSnapshot >= 0 &&
                 selectedGpuSnapshot < static_cast<int>(gpuSnapshot.size())) {
                 GpuInfo& gpu = gpuSnapshot[selectedGpuSnapshot];
@@ -10054,6 +10738,92 @@ static void DrawSettingsHardware(bool& changed)
                 }
             } else {
                 SettingsUi::Muted("未检测到可选择的 GPU。");
+            }
+        }
+    }
+    SettingsUi::EndCard();
+
+    if (SettingsUi::BeginCard(
+            "##frame_telemetry", "实验性帧遥测",
+            "选择正式 FPS 来源或运行双源对照")) {
+        auto diagnostics = g_frameTelemetry.ReadDiagnostics();
+        int selectedMode = std::clamp(g_Config.frameDataSourceMode, 0, 2);
+        bool modeChanged = false;
+        modeChanged |= ImGui::RadioButton(
+            "Legacy ETW（默认）", &selectedMode, 0);
+        modeChanged |= ImGui::RadioButton(
+            "PresentMon 实验模式", &selectedMode, 1);
+        modeChanged |= ImGui::RadioButton(
+            "双源影子对照（显示仍用 Legacy）", &selectedMode, 2);
+        if (modeChanged) {
+            g_Config.frameDataSourceMode = selectedMode;
+            const std::filesystem::path moduleDirectory =
+                g_executablePathWide.empty()
+                    ? std::filesystem::current_path()
+                    : std::filesystem::path(g_executablePathWide).parent_path();
+            StopEtwSession();
+            g_frameTelemetry.ConfigureMode(
+                static_cast<fpsoverlay::telemetry::FrameDataSourceMode>(
+                    selectedMode),
+                moduleDirectory, APP_VERSION);
+            g_etwAvailable = StartEtwSession();
+            diagnostics = g_frameTelemetry.ReadDiagnostics();
+            changed = true;
+        }
+        const bool legacyHealthy =
+            diagnostics.legacy.state ==
+                fpsoverlay::telemetry::FrameProviderState::Running ||
+            diagnostics.legacy.state ==
+                fpsoverlay::telemetry::FrameProviderState::NoData;
+        ImGui::TextWrapped(
+            "Legacy ETW 保持默认。PresentMon 实验模式只在目标 PID 匹配、"
+            "进程运行且帧数据持续健康时驱动 FPS 和报告；哈希错误、启动失败、"
+            "超时、异常退出或数据失效会立即回退 Legacy。双源影子对照始终由 "
+            "Legacy 驱动显示，并在后台生成有大小上限的诊断记录。"
+        );
+        const bool activePresentMon =
+            diagnostics.activeSource ==
+                fpsoverlay::telemetry::FrameSource::PresentMon;
+        SettingsUi::Status(
+            "当前正式源：",
+            activePresentMon ? "PresentMon 实验" : "Legacy ETW",
+            !diagnostics.fallbackActive &&
+                (activePresentMon ? diagnostics.presentMonHealthy
+                                  : legacyHealthy));
+        if (diagnostics.fallbackActive) {
+            ImGui::TextColored(SettingsUi::Warning(),
+                               "已自动回退 Legacy：%s",
+                               diagnostics.fallbackReason.c_str());
+        } else if (!diagnostics.fallbackReason.empty()) {
+            SettingsUi::MutedWrapped("状态：%s",
+                                     diagnostics.fallbackReason.c_str());
+        }
+        if (selectedMode != 0) {
+            SettingsUi::Status(
+                selectedMode == 2 ? "影子数据源：" : "PresentMon 状态：",
+                fpsoverlay::telemetry::ToString(
+                    diagnostics.presentMon.state),
+                diagnostics.presentMonHealthy);
+            if (!diagnostics.presentMon.detail.empty())
+                ImGui::TextWrapped("状态说明：%s",
+                                   diagnostics.presentMon.detail.c_str());
+            ImGui::Text("快照发布：%.3f ms",
+                        static_cast<double>(diagnostics.lastSnapshotPublishNs) /
+                            1000000.0);
+            if (selectedMode == 2) {
+                ImGui::Text("对照写入：%.2f MiB，队列丢弃：%llu",
+                            static_cast<double>(
+                                diagnostics.comparisonBytesWritten) /
+                                (1024.0 * 1024.0),
+                            static_cast<unsigned long long>(
+                                diagnostics.comparisonQueueDrops));
+            }
+            if (selectedMode == 2 && !diagnostics.comparisonPath.empty() &&
+                ImGui::Button("打开帧遥测诊断目录", ImVec2(-1.0f, 0.0f))) {
+                const std::filesystem::path directory =
+                    diagnostics.comparisonPath.parent_path();
+                ShellExecuteW(nullptr, L"open", directory.c_str(),
+                              nullptr, nullptr, SW_SHOWNORMAL);
             }
         }
     }
@@ -10103,7 +10873,7 @@ static void DrawSettingsSidebar(bool liveSettings)
 {
     const bool compact =
         ImGui::GetIO().DisplaySize.x < 820.0f * g_dpiScale;
-    const float sidebarWidth = (compact ? 142.0f : 168.0f) * g_dpiScale;
+    const float sidebarWidth = 192.0f * g_dpiScale;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.052f, 0.054f, 0.065f, 1.0f));
     ImGui::BeginChild("##settings_sidebar", ImVec2(sidebarWidth, 0.0f),
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
@@ -10146,14 +10916,19 @@ static void DrawSettingsSidebar(bool liveSettings)
         ImGui::Spacing();
     }
 
-    DrawSettingsNavItem("控制中心", "状态与快捷操作", SETTINGS_HOME);
-    DrawSettingsNavItem("监控项目", "指标显示开关", SETTINGS_MONITOR);
-    DrawSettingsNavItem("游戏内监控", "布局与显示效果", SETTINGS_OVERLAY);
-    DrawSettingsNavItem("桌面显示", "仅桌面显示监测", SETTINGS_DESKTOP);
-    DrawSettingsNavItem("控制与启动", "快捷键和自启动", SETTINGS_CONTROL);
-    DrawSettingsNavItem("硬件信息", "传感器与诊断", SETTINGS_HARDWARE);
-    DrawSettingsNavItem("提醒与功耗", "告警和整机模型", SETTINGS_FEATURES);
-    DrawSettingsNavItem("游戏报告", "历史记录与性能曲线", SETTINGS_GAME_REPORT);
+    SettingsUi::SearchField("##settings_search", "搜索设置...",
+                            g_settingsSearch, sizeof(g_settingsSearch));
+    ImGui::Spacing();
+    size_t matchedPages = 0;
+    for (size_t page = 0; page < SettingsExperience::Pages.size(); ++page) {
+        if (!SettingsExperience::PageMatches(page, g_settingsSearch))
+            continue;
+        const auto& entry = SettingsExperience::Pages[page];
+        DrawSettingsNavItem(entry.title, entry.hint, static_cast<int>(page));
+        ++matchedPages;
+    }
+    if (matchedPages == 0)
+        SettingsUi::MutedWrapped("未找到匹配设置");
 
     const float footerHeight = 86.0f * g_dpiScale;
     if (ImGui::GetContentRegionAvail().y > footerHeight)
@@ -10161,7 +10936,7 @@ static void DrawSettingsSidebar(bool liveSettings)
                              ImGui::GetContentRegionAvail().y - footerHeight);
     ImGui::Separator();
     const bool overlayActive = g_Mode == MODE_OVERLAY && g_OvlVisible;
-    SettingsUi::Muted("OVERLAY STATUS");
+    SettingsUi::Muted("监测状态");
     ImGui::TextColored(overlayActive ? SettingsUi::Success() : SettingsUi::Warning(),
                        "%s", overlayActive ? "运行中" :
                            (g_Mode == MODE_CONFIG ? "尚未启动" : "已隐藏"));
@@ -10216,49 +10991,79 @@ static void DrawSettingsStatusBar(bool liveSettings)
              VER_SHORT_STRING,
              static_cast<int>(std::lround(g_dpiScale * 100.0f)));
 
+    const auto saveState = SettingsExperience::ConfigSaveState(g_ConfigDirty, g_ConfigSaveFailed);
+    const bool canSave = saveState != SettingsExperience::SaveState::Saved;
+    const char* saveText = saveState == SettingsExperience::SaveState::Failed
+        ? "保存失败" : (canSave ? "待保存" : "已保存");
+    const ImVec4 saveColor = saveState == SettingsExperience::SaveState::Failed
+        ? SettingsUi::Danger() : (canSave ? SettingsUi::Warning() : SettingsUi::MutedColor());
+    const float gap = ImGui::GetStyle().ItemSpacing.x;
+    const float buttonWidth = ImGui::CalcTextSize("立即保存").x +
+                              ImGui::GetStyle().FramePadding.x * 2.0f;
+    float rightWidth = ImGui::CalcTextSize(saveText).x +
+                       ImGui::GetStyle().CellPadding.x * 2.0f;
+    if (canSave)
+        rightWidth += buttonWidth + gap;
+    const float primaryWidth = ImGui::CalcTextSize(primary).x + 20.0f * g_dpiScale;
+    const bool showBuild = ImGui::GetContentRegionAvail().x >
+        rightWidth + ImGui::CalcTextSize(build).x + primaryWidth + 180.0f * g_dpiScale;
+    if (showBuild)
+        rightWidth += ImGui::CalcTextSize(build).x + gap;
+
     ImGui::PushStyleColor(ImGuiCol_ChildBg,
                           ImVec4(0.037f, 0.041f, 0.052f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_Border,
                           ImVec4(0.16f, 0.18f, 0.22f, 1.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(10.0f * g_dpiScale, 4.0f * g_dpiScale));
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(4.0f * g_dpiScale, 0.0f));
     ImGui::BeginChild("##settings_status_bar",
-                      ImVec2(0.0f, 32.0f * g_dpiScale),
+                      ImVec2(0.0f, SettingsExperience::StatusBarHeight(ImGui::GetFrameHeight(), g_dpiScale)),
                       ImGuiChildFlags_Borders |
-                          ImGuiChildFlags_AlwaysUseWindowPadding);
+                          ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
-    const float lineHeight = ImGui::GetTextLineHeight();
-    const ImVec2 dotStart = ImGui::GetCursorScreenPos();
-    ImGui::GetWindowDrawList()->AddCircleFilled(
-        ImVec2(dotStart.x + 5.0f * g_dpiScale,
-               dotStart.y + lineHeight * 0.5f),
-        3.0f * g_dpiScale,
-        ImGui::ColorConvertFloat4ToU32(primaryColor));
-    ImGui::Dummy(ImVec2(12.0f * g_dpiScale, lineHeight));
-    ImGui::SameLine(0.0f, 4.0f * g_dpiScale);
-    ImGui::TextColored(primaryColor, "%s", primary);
-
-    const float availableWidth = ImGui::GetWindowContentRegionMax().x -
-                                 ImGui::GetWindowContentRegionMin().x;
-    const bool showDetail = availableWidth >= 610.0f * g_dpiScale;
-    if (showDetail) {
-        ImGui::SameLine(0.0f, 12.0f * g_dpiScale);
-        ImGui::TextColored(SettingsUi::MutedColor(), "%s", detail);
-    }
-
-    const float buildWidth = ImGui::CalcTextSize(build).x;
-    const float buildX = ImGui::GetWindowContentRegionMax().x - buildWidth;
-    float leftWidth = 16.0f * g_dpiScale + ImGui::CalcTextSize(primary).x;
-    if (showDetail) {
-        leftWidth += 12.0f * g_dpiScale + ImGui::CalcTextSize(detail).x;
-    }
-    const float leftEnd = ImGui::GetWindowContentRegionMin().x + leftWidth;
-    if (buildX > leftEnd + 12.0f * g_dpiScale) {
-        ImGui::SameLine(buildX);
-        ImGui::TextColored(SettingsUi::MutedColor(), "%s", build);
+    if (ImGui::BeginTable("##status_layout", 2, ImGuiTableFlags_SizingStretchProp)) {
+        ImGui::TableSetupColumn("##status", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("##save", ImGuiTableColumnFlags_WidthFixed, rightWidth);
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(primaryColor, "%s", primary);
+        if (ImGui::GetContentRegionAvail().x > primaryWidth + 110.0f * g_dpiScale) {
+            ImGui::SameLine(0.0f, gap);
+            SettingsUi::ElidedText(detail, SettingsUi::MutedColor());
+        } else if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip("%s", detail);
+        }
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(saveColor, "%s", saveText);
+        if (canSave && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip("%s", saveState == SettingsExperience::SaveState::Failed
+                ? "配置写入失败，当前修改仍保留。请检查程序目录是否可写后重试。"
+                : "修改已应用；关闭设置时会保存，也可立即保存。");
+        }
+        if (canSave) {
+            ImGui::SameLine(0.0f, gap);
+#if defined(FPSOVERLAY_UI_QA)
+            ImGui::BeginDisabled();
+            ImGui::Button("立即保存");
+            ImGui::EndDisabled();
+#else
+            if (ImGui::Button("立即保存"))
+                FlushConfigIfDirty(true);
+#endif
+        }
+        if (showBuild) {
+            ImGui::SameLine(0.0f, gap);
+            ImGui::TextColored(SettingsUi::MutedColor(), "%s", build);
+        }
+        ImGui::EndTable();
     }
 
     ImGui::EndChild();
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(3);
     ImGui::PopStyleColor(2);
 }
 
@@ -10267,13 +11072,14 @@ static void DrawSettingsDashboard(bool liveSettings, bool& changed)
     if (g_SettingsFont)
         ImGui::PushFont(g_SettingsFont);
 
-    const float statusHeight = 32.0f * g_dpiScale;
+    const float statusHeight = SettingsExperience::StatusBarHeight(ImGui::GetFrameHeight(), g_dpiScale);
     const float statusGap = ImGui::GetStyle().ItemSpacing.y;
     ImGui::BeginChild("##settings_workspace",
                       ImVec2(0.0f, -(statusHeight + statusGap)),
                       ImGuiChildFlags_None);
     DrawSettingsSidebar(liveSettings);
     ImGui::SameLine(0.0f, 0.0f);
+    ImGui::PushID(g_settingsPage);
     ImGui::BeginChild("##settings_content", ImVec2(0.0f, 0.0f),
                       ImGuiChildFlags_AlwaysUseWindowPadding);
     const float headerWidth = ImGui::GetContentRegionAvail().x;
@@ -10304,6 +11110,7 @@ static void DrawSettingsDashboard(bool liveSettings, bool& changed)
     ImGui::Spacing();
     DrawSettingsPageContent(changed);
     ImGui::EndChild();
+    ImGui::PopID();
     ImGui::EndChild();
 
     DrawSettingsStatusBar(liveSettings);
@@ -10730,12 +11537,398 @@ static void RenderLiveSettingsWindow()
 // ═══════════════════════════════════════════════════════════════════════════
 // WinMain
 // ═══════════════════════════════════════════════════════════════════════════
-int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
+#if defined(FPSOVERLAY_UI_QA)
+static bool RunDesktopIdentitySelfTest()
 {
-    struct InstanceMutexGuard {
-        HANDLE handle = nullptr;
-        ~InstanceMutexGuard() { if (handle) CloseHandle(handle); }
-    } instanceMutex;
+    return IsKnownDesktopProcess("GameGuard.des (nProtect GameGuard Launcher)") &&
+           IsKnownDesktopProcess("ACE-Helper.exe") &&
+           IsKnownDesktopProcess("EasyAntiCheat_EOS.exe") &&
+           IsKnownDesktopProcess("obs64.exe") &&
+           IsKnownDesktopProcess("wallpaperui.exe") &&
+           !IsKnownDesktopProcess("helldivers2.exe (HELLDIVERS 2)") &&
+           HasStrongGameIdentity("shadPS4.exe", "C:\\Emulators\\shadPS4.exe");
+}
+
+static bool RunLhwmRecoveryPolicySelfTest()
+{
+    constexpr ULONGLONG now = 120000;
+    const bool healthyPoll = DecideLhwmRecoveryAction(
+        now, true, now - 1000, false, 0, 0, 0) ==
+        LhwmRecoveryAction::None;
+    const bool stalledPoll = DecideLhwmRecoveryAction(
+        now, true, now - kLhwmPollHangTimeoutMs, false, 0, 0, 0) ==
+        LhwmRecoveryAction::RestartProcess;
+    const bool invalidSensors = DecideLhwmRecoveryAction(
+        now, false, 0, false, 0,
+        now - kLhwmInvalidSensorRescanMs, 0) ==
+        LhwmRecoveryAction::Rescan;
+    const bool rescanCooldown = DecideLhwmRecoveryAction(
+        now, false, 0, false, 0,
+        now - kLhwmInvalidSensorRescanMs,
+        now - kLhwmAutomaticRescanCooldownMs + 1) ==
+        LhwmRecoveryAction::None;
+    const bool displayDelay = DecideLhwmRecoveryAction(
+        now, false, 0, true, now + 1, 0, 0) ==
+        LhwmRecoveryAction::None;
+    const bool displayReady = DecideLhwmRecoveryAction(
+        now, false, 0, true, now, 0, 0) ==
+        LhwmRecoveryAction::Rescan;
+    return healthyPoll && stalledPoll && invalidSensors && rescanCooldown &&
+           displayDelay && displayReady;
+}
+
+static bool RunEtwRecoveryPolicySelfTest()
+{
+    constexpr ULONGLONG now = 120000;
+    const bool healthy = !IsEtwSessionUnhealthy(
+        true, false, true, ERROR_SUCCESS);
+    const bool missingSession = IsEtwSessionUnhealthy(
+        true, false, false, ERROR_INVALID_HANDLE);
+    const bool consumerExited = IsEtwSessionUnhealthy(
+        false, true, true, ERROR_SUCCESS);
+    const bool queryFailed = IsEtwSessionUnhealthy(
+        true, false, true, ERROR_FILE_NOT_FOUND);
+    const bool delayHonored = !IsEtwRecoveryReady(
+        now, true, now + 1, 0);
+    const bool readyAfterDelay = IsEtwRecoveryReady(
+        now, true, now, 0);
+    const bool cooldownHonored = !IsEtwRecoveryReady(
+        now, true, now, now - kEtwRecoveryCooldownMs + 1);
+    const bool readyAfterCooldown = IsEtwRecoveryReady(
+        now, true, now, now - kEtwRecoveryCooldownMs);
+    return healthy && missingSession && consumerExited && queryFailed &&
+           delayHonored && readyAfterDelay && cooldownHonored &&
+           readyAfterCooldown;
+}
+
+static bool RunLhwmSnapshotRecoverySelfTest()
+{
+    // Exercise the production apply paths without entering any sensor or
+    // restart API. Headless QA exits before normal application initialization.
+    bool ok = ShouldRestartFaultedLhwm(true, false) &&
+        !ShouldRestartFaultedLhwm(false, false) &&
+        !ShouldRestartFaultedLhwm(true, true) &&
+        !ShouldRestartFaultedLhwm(false, true);
+    g_lhwmGeneration.store(100);
+    g_lhwmAvailable.store(true);
+    g_lhwmReadsPaused.store(false);
+    g_lhwmNativeFaulted.store(false);
+    g_lhwmResumeReadyTick.store(0);
+    g_PowerRecoveryStatus.store(PowerRecoveryStatus::Idle);
+    auto publish = [](unsigned long long generation, float temperature) {
+        LhwmStatsSnapshot snap;
+        snap.valid = true;
+        snap.generation = generation;
+        snap.cpuTemperatureExpected = true;
+        snap.gpuTemperatureExpected = true;
+        snap.lhwmCpuTemp = temperature;
+        snap.gpuTemp = 55.0f;
+        snap.gpuUsage = 70.0f;
+        snap.gpuPower = 100.0f;
+        g_asyncLhwmStatsSnapshot = std::move(snap);
+        g_asyncLhwmStatsSequence.fetch_add(1);
+        ApplyAsyncLHWMStatsSnapshot();
+    };
+    publish(100, 62.0f);
+    ok = ok && g_cpuTemp == 62.0f && g_gpuPower == 100.0f &&
+        g_lhwmHasHealthySnapshot;
+
+    // A fault may occur after CPU/GPU temperatures were read successfully.
+    g_PowerRecoveryStatus.store(PowerRecoveryStatus::Recovering);
+    g_lhwmNativeFaulted.store(true);
+    g_lhwmAvailable.store(false);
+    publish(100, 99.0f);
+    ok = ok && !IsCurrentLhwmSample(100) && g_cpuTemp == 62.0f &&
+        g_PowerRecoveryStatus.load() == PowerRecoveryStatus::Recovering;
+
+    g_lhwmNativeFaulted.store(false);
+    g_lhwmAvailable.store(true);
+    g_lhwmGeneration.store(101);
+    publish(100, 99.0f); // Late pre-rescan snapshot after provider recovery.
+    ok = ok && !IsCurrentLhwmSample(100) && g_cpuTemp == 62.0f;
+    g_lhwmReadsPaused.store(true);
+    publish(101, 99.0f);
+    ok = ok && !IsCurrentLhwmSample(101) && g_cpuTemp == 62.0f;
+    g_lhwmReadsPaused.store(false);
+    g_lhwmHasHealthySnapshot = false;
+    g_asyncLhwmStatsSnapshot = {};
+    g_asyncLhwmStatsSnapshot.valid = true;
+    g_asyncLhwmStatsSnapshot.generation = 101;
+    g_asyncLhwmStatsSequence.fetch_add(1);
+    ApplyAsyncLHWMStatsSnapshot();
+    ok = ok && !g_lhwmHasHealthySnapshot &&
+        g_PowerRecoveryStatus.load() == PowerRecoveryStatus::Recovering;
+
+    g_comparisonPowerSampleGeneration = 101;
+    g_comparisonGpuPower.store(80.0f);
+    g_comparisonPowerSampleSequence.fetch_add(1);
+    ApplyComparisonPowerPollSnapshot();
+    ok = ok && g_gpuPower == 80.0f;
+    g_lhwmNativeFaulted.store(true);
+    g_comparisonGpuPower.store(999.0f);
+    g_comparisonPowerSampleSequence.fetch_add(1);
+    ApplyComparisonPowerPollSnapshot();
+    ok = ok && g_gpuPower == 80.0f;
+    g_lhwmNativeFaulted.store(false);
+    g_lhwmGeneration.store(102);
+    g_comparisonPowerSampleSequence.fetch_add(1);
+    ApplyComparisonPowerPollSnapshot();
+    ok = ok && g_gpuPower == 80.0f;
+    g_lhwmAvailable.store(false);
+    g_PowerRecoveryStatus.store(PowerRecoveryStatus::Idle);
+    return ok;
+}
+
+static bool IsHeadlessQaRequested()
+{
+    int argumentCount = 0;
+    LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
+    if (arguments == nullptr)
+        return false;
+
+    bool requested = false;
+    for (int index = 1; index < argumentCount; ++index) {
+        if (_wcsicmp(arguments[index], L"--headless-qa") == 0 ||
+            _wcsicmp(arguments[index], L"--self-test") == 0) {
+            requested = true;
+            break;
+        }
+    }
+    LocalFree(arguments);
+    return requested;
+}
+
+static int RunHeadlessQa()
+{
+    if (!RunHeadlessQaCoreSelfTests())
+        return 211;
+    if (!RunGameRecognitionExclusionSelfTest())
+        return 212;
+    if (!RunDesktopIdentitySelfTest())
+        return 213;
+    if (!RunEtwAccumulatorSelfTest())
+        return 214;
+    if (!GameSessionReportFeature::RunHeadlessSelfTests())
+        return 215;
+    if (!fpsoverlay::telemetry::RunFrameTelemetryCoordinatorSelfTests())
+        return 216;
+    if (!RunLhwmRecoveryPolicySelfTest())
+        return 217;
+    if (!RunEtwRecoveryPolicySelfTest())
+        return 218;
+    if (!RunLhwmSnapshotRecoverySelfTest())
+        return 219;
+    if (!LaptopPowerFeature::RunHeadlessSelfTests())
+        return 220;
+    if (!RunSettingsExperienceSelfTests())
+        return 221;
+    return 0;
+}
+#endif
+
+#if defined(FPSOVERLAY_UI_QA)
+#include "UiPreviewQa.h"
+
+static int RunOverlayRecoveryQa(HINSTANCE instance)
+{
+    const char* className = "FPSOverlay.RecoveryQa";
+    WNDCLASSA wc = {};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = instance;
+    wc.lpszClassName = className;
+    if (!RegisterClassA(&wc))
+        return 230;
+
+    g_Mode = MODE_OVERLAY;
+    g_hwnd = CreateWindowExA(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+                               WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                            className, "FPSOverlay recovery QA", WS_POPUP,
+                            100, 100, 320, 160, nullptr, nullptr, instance, nullptr);
+    if (!g_hwnd)
+        return 231;
+
+    IMGUI_CHECKVERSION();
+    ImGuiContext* context = ImGui::CreateContext();
+    const int result = [&]() {
+        OverlayDrag drag{};
+        ImVec2 panel{10, 20};
+        const POINT start{-800, 40}, end{-780, 60};
+        if (UpdateOverlayDrag(drag, start, panel, false, false, 6) ||
+            UpdateOverlayDrag(drag, start, panel, true, true, 6) ||
+            UpdateOverlayDrag(drag, start, panel, false, false, 6) ||
+            UpdateOverlayDrag(drag, start, panel, true, true, 6) ||
+            UpdateOverlayDrag(drag, end, panel, false, true, 6) ||
+            !UpdateOverlayDrag(drag, end, panel, false, false, 6) ||
+            panel.x != 30 || panel.y != 40 ||
+            UpdateOverlayDrag(drag, end, panel, false, false, 6))
+            return 243;
+        const RECT area{0, 0, 800, 600};
+        const ImVec2 size{120.f, 48.f};
+        const ImVec2 fit = FitOverlayPanel(ImVec2(1860.f, 1010.f), size, area);
+        const ImVec2 inside = FitOverlayPanel(ImVec2(125.f, 150.f), size, area);
+        const ImVec2 oversized = FitOverlayPanel(ImVec2(20.f, 20.f), ImVec2(900.f, 620.f), area);
+        if (fit.x != 680.f || fit.y != 552.f || inside.x != 125.f || inside.y != 150.f ||
+            oversized.x != 0.f || oversized.y != 0.f)
+            return 241;
+        g_overlayBounds = {10, 10, 55, 28};
+        POINT hit{15, 15}, miss{5, 5};
+        if (!ClientToScreen(g_hwnd, &hit) || !ClientToScreen(g_hwnd, &miss) ||
+            !OverlayContainsScreenPoint(g_hwnd, hit) || OverlayContainsScreenPoint(g_hwnd, miss))
+            return 242;
+        const HWND previousForeground = GetForegroundWindow();
+        if (!SyncOverlayWindowVisibility(g_hwnd, true))
+            return 232;
+        ShowWindow(g_hwnd, SW_MINIMIZE);
+        const HWND foregroundBeforeRestore = GetForegroundWindow();
+        if (!IsIconic(g_hwnd) || !SyncOverlayWindowVisibility(g_hwnd, true) ||
+            IsIconic(g_hwnd) || GetForegroundWindow() != foregroundBeforeRestore)
+            return 233;
+        ShowWindow(g_hwnd, SW_HIDE);
+        if (!SyncOverlayWindowVisibility(g_hwnd, true) ||
+            !IsWindowVisible(g_hwnd) || GetForegroundWindow() != foregroundBeforeRestore)
+            return 234;
+        SyncOverlayWindowVisibility(g_hwnd, false);
+        if (IsWindowVisible(g_hwnd) || SyncOverlayWindowVisibility(g_hwnd, false))
+            return 235;
+        SyncOverlayWindowVisibility(g_hwnd, true);
+        if (!InitBackends())
+            return 236;
+
+        // Bind the old buffer just as Present does, then resize the actual HWND.
+        g_pd3dDeviceContext->OMSetRenderTargets(1, &g_pRenderTargetView, nullptr);
+        if (!SetWindowPos(g_hwnd, nullptr, 0, 0, 400, 190,
+                          SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) ||
+            !g_pRenderTargetView || g_D3DRecoveryPending)
+            return 237;
+        SendMessageW(g_hwnd, WM_APP_TRAY_COMMAND, IDM_RESTORE_OVERLAY, 0);
+        if (!g_OverlayRestoreRequested)
+            return 238;
+        ScheduleOverlayDisplayRefresh(0, "QA display refresh");
+        if (!RefreshOverlayRenderingIfDue() || !g_D3DRecoveryPending ||
+            !RecoverD3DDevice() || !g_pRenderTargetView ||
+            FAILED(g_pSwapChain->Present(0, DXGI_PRESENT_TEST)))
+            return 239;
+        if (previousForeground == g_hwnd)
+            return 240;
+        return 0;
+    }();
+    g_Running = false;
+    ShutdownBackends();
+    ImGui::DestroyContext(context);
+    DestroyWindow(g_hwnd);
+    UnregisterClassA(className, instance);
+    return result;
+}
+#endif
+
+static DWORD ParseSensorRecoveryParentPid(const char* commandLine)
+{
+    if (!commandLine)
+        return 0;
+    constexpr char prefix[] = "--sensor-recovery-parent=";
+    const char* value = strstr(commandLine, prefix);
+    if (!value)
+        return 0;
+    value += sizeof(prefix) - 1;
+    char* end = nullptr;
+    const unsigned long parsed = strtoul(value, &end, 10);
+    return end != value && parsed != 0 ? static_cast<DWORD>(parsed) : 0;
+}
+
+static void WaitForSensorRecoveryParent(const char* commandLine)
+{
+    const DWORD parentPid = ParseSensorRecoveryParentPid(commandLine);
+    if (parentPid == 0 || parentPid == GetCurrentProcessId())
+        return;
+
+    fpsoverlay::win32::UniqueHandle parent(OpenProcess(
+        SYNCHRONIZE | PROCESS_TERMINATE, FALSE, parentPid));
+    if (!parent) {
+        Sleep(750);
+        return;
+    }
+    const DWORD waitResult = WaitForSingleObject(parent.get(), 20000);
+    if (waitResult == WAIT_TIMEOUT) {
+        TerminateProcess(parent.get(), 0);
+        WaitForSingleObject(parent.get(), 5000);
+    }
+    Sleep(500);
+}
+
+static bool LaunchSensorRecoveryReplacement()
+{
+    std::wstring executable = g_executablePathWide;
+    if (executable.empty()) {
+        std::vector<wchar_t> modulePath(kExtendedPathCapacity, L'\0');
+        const DWORD length = GetModuleFileNameW(
+            nullptr, modulePath.data(), static_cast<DWORD>(modulePath.size()));
+        if (length == 0 || length >= modulePath.size())
+            return false;
+        executable.assign(modulePath.data(), length);
+    }
+
+    std::wstring commandLine = L"\"" + executable +
+        L"\" --sensor-recovery-parent=" +
+        std::to_wstring(GetCurrentProcessId());
+    std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
+    mutableCommand.push_back(L'\0');
+    const std::filesystem::path executablePath(executable);
+    const std::wstring workingDirectory = executablePath.parent_path().wstring();
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process = {};
+    const BOOL created = CreateProcessW(
+        executable.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE,
+        CREATE_UNICODE_ENVIRONMENT, nullptr,
+        workingDirectory.empty() ? nullptr : workingDirectory.c_str(),
+        &startup, &process);
+    if (!created)
+        return false;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+}
+
+static void PerformSensorRecoveryRestart()
+{
+    if (!g_lhwmProcessRestartRequested.load(std::memory_order_acquire))
+        return;
+    g_lhwmProcessRestartRequested.store(false, std::memory_order_release);
+    if (g_lhwmRecoveryRestartAttempted)
+        return;
+    g_lhwmRecoveryRestartAttempted = true;
+    if (!LaunchSensorRecoveryReplacement()) {
+        const DWORD error = GetLastError();
+        g_lhwmProcessRestartRequested.store(false, std::memory_order_release);
+        SetPowerRecoveryStatus(PowerRecoveryStatus::Failed,
+                               "automatic application restart failed");
+        LogLine("LibreHardwareMonitor recovery restart launch failed: err=%lu",
+                static_cast<unsigned long>(error));
+        return;
+    }
+
+    SaveConfig(g_Config);
+    LogLine("Restarting FPSOverlay to rebuild faulted/stalled hardware provider (one attempt)");
+    g_FeatureRegistry.Shutdown();
+    ExitProcess(0);
+}
+
+int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
+                   _In_ LPSTR commandLine, _In_ int)
+{
+#if defined(FPSOVERLAY_UI_QA)
+    if (IsHeadlessQaRequested())
+        return RunHeadlessQa();
+    if (commandLine && strstr(commandLine, "--overlay-recovery-qa") != nullptr)
+        return RunOverlayRecoveryQa(hInst);
+    if (commandLine && strstr(commandLine, "--ui-preview") != nullptr)
+        return RunUiPreviewQa(hInst);
+#endif
+    g_mainThreadId = GetCurrentThreadId();
+    g_lhwmRecoveryRestartAttempted = ParseSensorRecoveryParentPid(commandLine) != 0;
+    WaitForSensorRecoveryParent(commandLine);
+
+    fpsoverlay::win32::UniqueHandle instanceMutex;
 
     g_hInstance = hInst;
 #if defined(FPSOVERLAY_UI_QA)
@@ -10748,12 +11941,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
     mutexAttributes.nLength = sizeof(mutexAttributes);
     mutexAttributes.lpSecurityDescriptor = mutexDescriptor;
     SetLastError(ERROR_SUCCESS);
-    instanceMutex.handle = CreateMutexW(
-        mutexDescriptor ? &mutexAttributes : nullptr, TRUE, kInstanceMutexName);
+    instanceMutex.reset(CreateMutexW(
+        mutexDescriptor ? &mutexAttributes : nullptr, TRUE,
+        kInstanceMutexName));
     const DWORD instanceMutexError = GetLastError();
     if (mutexDescriptor)
         LocalFree(mutexDescriptor);
-    if (instanceMutex.handle && instanceMutexError == ERROR_ALREADY_EXISTS) {
+    if (instanceMutex && instanceMutexError == ERROR_ALREADY_EXISTS) {
         HWND existing = nullptr;
         for (int retry = 0; retry < 40 && !existing; ++retry) {
             existing = FindVerifiedExistingInstanceWindow();
@@ -10764,11 +11958,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             PostMessageW(existing, WM_APP_TRAY_COMMAND, IDM_SETTINGS, 0);
             return 0;
         }
-        CloseHandle(instanceMutex.handle);
-        instanceMutex.handle = nullptr;
+        instanceMutex.reset();
         LogLine("Ignored unverified single-instance object");
     }
-    if (!instanceMutex.handle)
+    if (!instanceMutex)
         LogLine("Single-instance mutex unavailable: err=%lu",
                 (unsigned long)instanceMutexError);
 
@@ -10782,6 +11975,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
 
     // ── Load saved configuration ──
     LoadConfig(g_Config);
+    const std::filesystem::path telemetryModuleDirectory =
+        g_executablePathWide.empty()
+            ? std::filesystem::current_path()
+            : std::filesystem::path(g_executablePathWide).parent_path();
+    g_frameTelemetry.ConfigureMode(
+        static_cast<fpsoverlay::telemetry::FrameDataSourceMode>(
+            std::clamp(g_Config.frameDataSourceMode, 0, 2)),
+        telemetryModuleDirectory, APP_VERSION);
     g_videoFullscreenDetector.SetEnabled(
         g_Config.desktopOnlyMode &&
         g_Config.videoFullscreenDetectionEnabled);
@@ -10794,21 +11995,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             g_Config.layoutStyle, g_Config.overlayScale);
 #if defined(FPSOVERLAY_UI_QA)
     const bool recognitionSelfTest = RunGameRecognitionExclusionSelfTest();
-    const bool desktopIdentitySelfTest =
-        IsKnownDesktopProcess("GameGuard.des (nProtect GameGuard Launcher)") &&
-        IsKnownDesktopProcess("ACE-Helper.exe") &&
-        IsKnownDesktopProcess("EasyAntiCheat_EOS.exe") &&
-        IsKnownDesktopProcess("obs64.exe") &&
-        IsKnownDesktopProcess("wallpaperui.exe") &&
-        !IsKnownDesktopProcess("helldivers2.exe (HELLDIVERS 2)") &&
-        HasStrongGameIdentity("shadPS4.exe", "C:\\Emulators\\shadPS4.exe");
+    const bool desktopIdentitySelfTest = RunDesktopIdentitySelfTest();
     const bool etwAccumulatorSelfTest = RunEtwAccumulatorSelfTest();
-    LogLine("QA startup self-tests: recognition=%d identity=%d etw=%d",
-            recognitionSelfTest ? 1 : 0,
-            desktopIdentitySelfTest ? 1 : 0,
-            etwAccumulatorSelfTest ? 1 : 0);
+    const bool frameTelemetrySelfTest =
+        fpsoverlay::telemetry::RunFrameTelemetryCoordinatorSelfTests();
+    LogLine("QA startup self-tests: recognition=%d identity=%d etw=%d telemetry=%d",
+             recognitionSelfTest ? 1 : 0,
+             desktopIdentitySelfTest ? 1 : 0,
+             etwAccumulatorSelfTest ? 1 : 0,
+             frameTelemetrySelfTest ? 1 : 0);
     if (!recognitionSelfTest || !desktopIdentitySelfTest ||
-        !etwAccumulatorSelfTest) {
+        !etwAccumulatorSelfTest || !frameTelemetrySelfTest) {
         std::terminate();
     }
 #endif
@@ -10849,7 +12046,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
         WS_OVERLAPPEDWINDOW,
         configRect.left, configRect.top, cfgW, ch,
         nullptr, nullptr, hInst, nullptr);
-    if (!g_hwnd) return 1;
+    if (!g_hwnd) {
+        LogLine("Initial settings window creation failed: err=%lu",
+                static_cast<unsigned long>(GetLastError()));
+        return 1;
+    }
     PublishCommandTargetWindow(g_hwnd);
     ApplyConfigWindowChrome(g_hwnd);
     SetWindowTextW(g_hwnd, L"FPSOverlay 设置中心");
@@ -10948,36 +12149,48 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
     bool autoSettingsTraceDone = false;
     ULONGLONG autoTrayTraceReadyTick = 0;
     bool autoTrayTraceDone = false;
-    while (g_Running)
+    while (g_Running && g_Pending != CMD_EXIT)
     {
         while (PeekMessage(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
-            TranslateMessage(&msg); DispatchMessage(&msg);
-            if (msg.message == WM_QUIT) g_Running = false;
+            if (msg.message == WM_QUIT) {
+                g_Running = false;
+                break;
+            }
+            if (!msg.hwnd && msg.message == WM_APP_TRAY_COMMAND) {
+                if (msg.wParam == IDM_RESTORE_OVERLAY)
+                    QueueOverlayRestore();
+                else if (msg.wParam == IDM_COPY_DIAGNOSTIC_SUMMARY)
+                    CopyDiagnosticSummaryToClipboard();
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
+            if (g_Pending == CMD_EXIT) {
+                g_Running = false;
+                break;
+            }
         }
-        if (!g_Running) break;
+        if (!g_Running || g_Pending == CMD_EXIT) break;
         // Session reports are rendered by their own native window. Keep the
         // current overlay/settings window untouched when a game ends.
         (void)g_FeatureRegistry.ConsumeGameSessionReportOpenRequest();
-        if (g_Mode == MODE_OVERLAY &&
-            (g_OverlayHostRecoveryPending || !g_hwnd || !IsWindow(g_hwnd))) {
-            if (!RecoverOverlayHostWindow()) {
-                MsgWaitForMultipleObjectsEx(
-                    0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                continue;
-            }
-        }
         if (g_PowerResumePending) {
             g_PowerResumePending = false;
             RestoreOverlayWindowAfterPowerResume();
+            if (g_Mode == MODE_OVERLAY)
+                ScheduleOverlayDisplayRefresh(750, "Windows power resume");
             if (HWND tray = g_trayHwnd.load(std::memory_order_acquire))
                 PostMessageW(tray, WM_APP_TRAY_RESTORE, 0, 0);
             DelayLhwmReadsAfterResume();
         }
+        MonitorAndRecoverEtwSession();
         ResumeLhwmReadsWhenReady();
         UpdatePowerRecoveryStatus();
+        MonitorLhwmHealth();
         ProcessLhwmRescanRequest();
+        PerformSensorRecoveryRestart();
         ApplyWmiCpuSnapshot();
-        if (g_D3DRecoveryPending && !RecoverD3DDevice()) {
+        if (g_Mode != MODE_OVERLAY && g_D3DRecoveryPending && !RecoverD3DDevice()) {
             MsgWaitForMultipleObjectsEx(
                 0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             continue;
@@ -11041,7 +12254,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             }
             g_SettingsTrace.commandEndUs = PerfNowUs();
         }
-        if (g_Pending == CMD_EXIT)          { g_Running = false; break; }
 
         FlushConfigIfDirty(false);
 
@@ -11520,12 +12732,23 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 continue;
             }
 
-            // ── Hotkeys (user-configurable) ──
+            // Track the current key state ourselves. The Win32 "recently pressed"
+            // bit is shared and may be consumed by the foreground application.
+            static int s_visibilityHotkey = 0;
+            static bool s_visibilityKeyDown = false;
+            const int visibilityHotkey = g_Config.toggleKey;
+            const bool visibilityKeyDown =
+                (GetAsyncKeyState(visibilityHotkey) & 0x8000) != 0;
+            const bool visibilityKeyPressed =
+                visibilityHotkey == s_visibilityHotkey &&
+                visibilityKeyDown && !s_visibilityKeyDown;
+            s_visibilityHotkey = visibilityHotkey;
+            s_visibilityKeyDown = visibilityKeyDown;
             if (g_ShowLiveSettings || g_listeningFor != 0) {
                 UpdateHotkeyCapture();
             } else {
-                if (GetAsyncKeyState(g_Config.toggleKey) & 1)
-                    g_OvlVisible = !g_OvlVisible;
+                if (visibilityKeyPressed)
+                    SetOverlayVisibility(!g_OvlVisible, "visibility hotkey");
                 if (GetAsyncKeyState(g_Config.layoutSwitchKey) & 1)
                     CycleOverlayLayout();
                 if (GetAsyncKeyState(g_Config.exitKey) & 1)
@@ -11709,10 +12932,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             
             // ── Reset FPS when target app changes or closes ──
             if (currentPid != 0 && currentPid != g_lastTargetPid) {
-                ResetGameFpsForTargetChange();
-                g_lastTargetPid = currentPid;
                 // Update process name
                 GetProcessName(currentPid, g_targetProcessName, sizeof(g_targetProcessName));
+                ResetGameFpsForTargetChange();
+                g_lastTargetPid = currentPid;
                 LogLine("Target process changed: pid=%lu name=%s",
                         (unsigned long)currentPid,
                         g_targetProcessName[0] ? g_targetProcessName : "N/A");
@@ -11720,9 +12943,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             if (currentPid == 0 && g_lastTargetPid != 0) {
                 LogLine("Target process cleared: previous pid=%lu",
                         (unsigned long)g_lastTargetPid);
+                g_targetProcessName[0] = '\0';
                 ResetGameFpsForTargetChange();
                 g_lastTargetPid = 0;
-                g_targetProcessName[0] = '\0';
             }
             // Also check if the process is still alive. Do not do this every frame:
             // OpenProcess can become expensive while the live settings panel is active.
@@ -11731,15 +12954,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             if (g_lastTargetPid != 0 && aliveNow - s_lastTargetAliveCheck >= 1000) {
                 s_lastTargetAliveCheck = aliveNow;
                 if (!IsProcessAlive(g_lastTargetPid)) {
-                    ResetGameFpsForTargetChange();
-                    g_lastTargetPid = 0;
                     g_targetPid.store(0, std::memory_order_relaxed);
                     g_targetProcessName[0] = '\0';
+                    ResetGameFpsForTargetChange();
+                    g_lastTargetPid = 0;
                     ClearGameOverlayDisplay();
                 }
             }
-
-            static bool wasVisible = true;
 
             // ── Periodic metrics (once/sec) ──
             // Skip ALL stats reading while dragging for maximum smoothness
@@ -11854,7 +13075,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             float ramUsed = cachedRamUsed;
             float ramTotal = cachedRamTotal;
 
-            // ── Game FPS (from ETW) ──
+            // ── Game FPS (selected provider with Legacy fallback) ──
             float gameFps = GetFreshGameFps();
             if (gameFps <= 0.0f) {
                 DWORD autoPid = 0;
@@ -11871,8 +13092,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                     }
                 }
             }
+            const auto fpsSnapshot = g_currentTelemetrySnapshot;
+            const int frameSourceKey = fpsSnapshot
+                ? static_cast<int>(fpsSnapshot->requestedFrameMode) * 10 +
+                    static_cast<int>(fpsSnapshot->activeFrameSource) * 2 +
+                    (fpsSnapshot->frameProviderFallbackActive ? 1 : 0)
+                : 0;
             const float averageFps = UpdateRollingAverageFps(
-                gameFps, g_targetPid.load(std::memory_order_relaxed));
+                gameFps, g_targetPid.load(std::memory_order_relaxed),
+                frameSourceKey);
             const float displayFps =
                 g_Config.useAverageFPS && averageFps > 0.0f ? averageFps : gameFps;
 
@@ -11880,11 +13108,20 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             // Only respond to CTRL when cursor is hovering over the overlay
             UpdateFeatureContext(gameFps, cpuUsage, ramUsed, ramTotal);
             g_FeatureRegistry.Update(g_FeatureContext);
+            static BrimDeckTelemetry::Publisher brimDeckTelemetry;
+            brimDeckTelemetry.Update(g_FeatureContext);
             LogPowerModelSnapshot(g_FeatureContext);
             if (g_FeatureContext.hasOverlayVisibilityRequest) {
-                g_OvlVisible = g_FeatureContext.requestOverlayVisible;
+                SetOverlayVisibility(g_FeatureContext.requestOverlayVisible, "game auto-overlay");
             }
 
+            if ((g_OverlayHostRecoveryPending || !g_hwnd || !IsWindow(g_hwnd)) &&
+                !RecoverOverlayHostWindow()) {
+                g_isDragging = false;
+                g_overlayDrag = {};
+                MsgWaitForMultipleObjectsEx(0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                continue;
+            }
             RenderLiveSettingsWindow();
             if (g_LiveSettingsRestorePending) {
                 FinishClosingLiveSettings();
@@ -11894,15 +13131,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             // Monitoring and Feature updates above must continue while the
             // transparent window is hidden. Only skip window placement and
             // rendering so active game reports retain a complete timeline.
+            if (g_OverlayRestoreRequested) {
+                g_OverlayRestoreRequested = false;
+                SetOverlayVisibility(true, "tray restore");
+                ScheduleOverlayDisplayRefresh(0, "tray restore");
+                LogLine("Overlay restore requested from tray: autoHidden=%d reason=%s",
+                        g_FullscreenAutoHidden ? 1 : 0, g_DesktopVisibilityReason);
+            }
             const bool effectiveOverlayVisible =
                 g_OvlVisible && !g_FullscreenAutoHidden;
-            bool visibilityChanged = false;
-            if (effectiveOverlayVisible != wasVisible) {
-                ShowWindow(g_hwnd, effectiveOverlayVisible ? SW_SHOWNA : SW_HIDE);
-                wasVisible = effectiveOverlayVisible;
-                visibilityChanged = true;
-            }
+            const bool windowRestored =
+                SyncOverlayWindowVisibility(g_hwnd, effectiveOverlayVisible);
             if (!effectiveOverlayVisible) {
+                g_overlayDrag = {};
+                g_isDragging = false;
+                g_OverlayOccludedSince = 0;
+                g_OverlayOcclusionRecoveryAttempted = false;
                 MsgWaitForMultipleObjectsEx(
                     0, nullptr, g_ShowLiveSettings ? 16 : 50,
                     QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -11915,17 +13159,27 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             const bool gameMonitor =
                 g_GameOverlayDisplayActive ||
                 g_DesktopVisibilityState == DESKTOP_VISIBILITY_GAME;
+            const bool refreshDisplay = RefreshOverlayRenderingIfDue();
+            if (windowRestored)
+                LogLine("Overlay window restored without activation: hwnd=%p", g_hwnd);
+            if (g_D3DRecoveryPending && !RecoverD3DDevice()) {
+                MsgWaitForMultipleObjectsEx(
+                    0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                continue;
+            }
             UpdateOverlayHostWindow(gameMonitor, placementFg,
-                                    placementTargetPid, visibilityChanged);
+                                    placementTargetPid, windowRestored || refreshDisplay);
+            if (g_D3DRecoveryPending)
+                continue;
 
             POINT cursorPt; GetCursorPos(&cursorPt);
-            bool cursorOverOverlay = PtInRect(&g_overlayBounds, cursorPt);
+            bool cursorOverOverlay = OverlayContainsScreenPoint(g_hwnd, cursorPt);
             bool ctrlKeyDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
             bool leftMouseDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
             
             // Track interaction and drag state separately
             // - interactionActive: controls click-through and window flags
-            // - g_isDragging: controls VSync (set by ImGui's drag detection for accuracy)
+            // - g_isDragging: controls VSync after the pointer crosses the drag threshold
             static bool interactionActive = false;
             
             // Reset drag state when mouse released
@@ -11948,7 +13202,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             }
             // While mouse is held, stay in interaction mode regardless of cursor position
             
-            bool ctrlHeld = interactionActive;
+            bool ctrlHeld = interactionActive || g_overlayDrag.active;
             const bool wantsOverlayInput = ctrlHeld;
             
             // Manage click-through state
@@ -11985,7 +13239,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                                          cursorPt.x, cursorPt.y, 0, g_hwnd, nullptr);
                 DestroyMenu(m);
                 switch (cmd) {
-                    case IDM_HIDE:       g_OvlVisible = false;           break;
+                    case IDM_HIDE:       SetOverlayVisibility(false, "overlay menu"); break;
                     case IDM_RESET_POS:
                         g_Config.customX = -1.f;
                         g_Config.customY = -1.f;
@@ -12003,25 +13257,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             ImGui::NewFrame();
 
             // Position: use custom if set, otherwise use corner preset
-            // IMPORTANT: Don't set position during interaction mode - let ImGui handle dragging
             float margin = (g_Config.layoutStyle == LAYOUT_STEAM || g_Config.layoutStyle == LAYOUT_GAMEPP) ? 0.f : 16.f;
-            static RECT work{};
-            static ULONGLONG s_lastWorkAreaPoll = 0;
-            static bool s_lastAnchorGameMonitor = false;
-            const ULONGLONG workAreaNow = GetTickCount64();
-            if (s_lastWorkAreaPoll == 0 ||
-                s_lastAnchorGameMonitor != g_OverlayUsingGameMonitor ||
-                workAreaNow - s_lastWorkAreaPoll >= 1000) {
-                if (g_OverlayUsingGameMonitor) {
-                    GetClientRect(g_hwnd, &work);
-                } else {
-                    SystemParametersInfo(SPI_GETWORKAREA, 0, &work, 0);
-                    MapWindowPoints(HWND_DESKTOP, g_hwnd,
-                                    reinterpret_cast<POINT*>(&work), 2);
-                }
-                s_lastWorkAreaPoll = workAreaNow;
-                s_lastAnchorGameMonitor = g_OverlayUsingGameMonitor;
-            }
+            RECT work{};
+            GetClientRect(g_hwnd, &work);
             const float wx = (float)work.left;
             const float wy = (float)work.top;
             const float sw = (float)(work.right - work.left);
@@ -12031,7 +13269,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
             
             if (hasCustomPos) {
                 // User has dragged the overlay - use their position
-                pos = ImVec2(g_Config.customX, g_Config.customY);
+                const ImVec2 lastSize(
+                    static_cast<float>(std::max<LONG>(1, g_overlayBounds.right - g_overlayBounds.left)),
+                    static_cast<float>(std::max<LONG>(1, g_overlayBounds.bottom - g_overlayBounds.top)));
+                pos = FitOverlayPanel(ImVec2(g_Config.customX, g_Config.customY), lastSize, work);
             } else {
                 // Use corner preset (coordinates within primary monitor work area)
                 switch (g_Config.position) {
@@ -12063,20 +13304,24 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 }
             }
             
-            // Only set position when NOT in interaction mode to avoid fighting with ImGui's drag
-            // - When not interacting: set position (either corner preset or saved custom position)
-            // - When interacting (ctrlHeld): let ImGui manage position freely for smooth dragging
-            // - g_overlayForceCornerSnap: after "Reset Position" menu, snap to corner even if CTRL still held
-            {
-                bool forceSnap = g_overlayForceCornerSnap;
-                if (forceSnap)
-                    g_overlayForceCornerSnap = false;
-                if (!ctrlHeld || forceSnap) {
-                    ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
-                }
+            static bool previousLeftDown = false;
+            const bool pressedOnPanel = ctrlKeyDown && cursorOverOverlay && leftMouseDown && !previousLeftDown;
+            previousLeftDown = leftMouseDown;
+            ImVec2 dragPos(static_cast<float>(g_overlayBounds.left), static_cast<float>(g_overlayBounds.top));
+            if (g_overlayForceCornerSnap)
+                g_overlayDrag = {};
+            const bool commitDrag = UpdateOverlayDrag(g_overlayDrag, cursorPt, dragPos, pressedOnPanel,
+                leftMouseDown, ImGui::GetIO().MouseDragThreshold);
+            g_isDragging = g_overlayDrag.moved;
+            if (g_isDragging || commitDrag) {
+                pos = dragPos;
+                pivot = ImVec2(0.f, 0.f);
             }
-            
+            ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
+            g_overlayForceCornerSnap = false;
+
             const float opacityPct = (float)g_Config.opacity;
+            const auto overlayPalette = SettingsUi::OverlayColors(g_Config.overlayColorScheme);
             const float overlayBgAlpha = ctrlHeld ? 1.0f : (opacityPct / 100.f);
             ImGui::SetNextWindowBgAlpha(overlayBgAlpha);
 
@@ -12089,9 +13334,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
                 ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
             
-            if (!ctrlHeld) {
-                wf |= ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs;
-            }
+            wf |= ImGuiWindowFlags_NoMove;
+            if (!ctrlHeld)
+                wf |= ImGuiWindowFlags_NoInputs;
 
             if (g_Config.layoutStyle == LAYOUT_STEAM || g_Config.layoutStyle == LAYOUT_GAMEPP) {
                 const bool gamepp = g_Config.layoutStyle == LAYOUT_GAMEPP;
@@ -12099,7 +13344,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, gamepp ? ImVec2(0.f, 0.f) : ImVec2(4.f * ovSc, 2.f * ovSc));
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.f);
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
-                ImGui::PushStyleColor(ImGuiCol_WindowBg, gamepp ? ImVec4(0.f, 0.f, 0.f, 0.f) : ImVec4(0.f, 0.f, 0.f, 1.f));
+                ImGui::PushStyleColor(ImGuiCol_WindowBg, gamepp ? ImVec4(0.f, 0.f, 0.f, 0.f) : SettingsUi::Surface0());
                 ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.22f, 0.22f, 0.24f, 0.f));
             }
 
@@ -12115,35 +13360,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 g_overlayBounds.bottom = (LONG)(wPos.y + wSize.y);
             }
             
-            // Save position when dragged and update drag state
-            if (ctrlHeld) {
-                ImVec2 winPos = ImGui::GetWindowPos();
-                g_Config.customX = winPos.x;
-                g_Config.customY = winPos.y;
-                
-                // Disable VSync as soon as user clicks in interaction mode
-                // (don't wait for drag threshold - this prevents initial lag)
-                if (leftMouseDown) {
-                    g_isDragging = true;
-                }
-            }
-            {
-                static bool s_prevOverlayLeftDown = false;
-                if (ctrlHeld && s_prevOverlayLeftDown && !leftMouseDown && g_Config.monitorSnap) {
-                    ImVec2 winPos = ImGui::GetWindowPos();
-                    ImVec2 winSize = ImGui::GetWindowSize();
+            if (commitDrag) {
+                ImVec2 finalPos = dragPos;
+                const ImVec2 size = ImGui::GetWindowSize();
+                if (g_Config.monitorSnap) {
                     const float snap = 32.f * g_dpiScale;
-                    if (fabsf(winPos.x - wx) <= snap) winPos.x = wx;
-                    if (fabsf((winPos.x + winSize.x) - (wx + sw)) <= snap) winPos.x = wx + sw - winSize.x;
-                    if (fabsf(winPos.y - wy) <= snap) winPos.y = wy;
-                    if (fabsf((winPos.y + winSize.y) - (wy + sh)) <= snap) winPos.y = wy + sh - winSize.y;
-                    g_Config.customX = winPos.x;
-                    g_Config.customY = winPos.y;
-                    MarkConfigDirty();
+                    if (fabsf(finalPos.x - wx) <= snap) finalPos.x = wx;
+                    if (fabsf(finalPos.x + size.x - wx - sw) <= snap) finalPos.x = wx + sw - size.x;
+                    if (fabsf(finalPos.y - wy) <= snap) finalPos.y = wy;
+                    if (fabsf(finalPos.y + size.y - wy - sh) <= snap) finalPos.y = wy + sh - size.y;
                 }
-                s_prevOverlayLeftDown = ctrlHeld && leftMouseDown;
+                finalPos = FitOverlayPanel(finalPos, size, work);
+                g_Config.customX = finalPos.x;
+                g_Config.customY = finalPos.y;
+                MarkConfigDirty();
             }
-            
+
             // ── Draw glowing border when CTRL is held ──
             if (ctrlHeld) {
                 ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -12175,12 +13407,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 const float rowH = 36.f * gpSc;
                 const float gap = 2.f * gpSc;
                 const float padX = 12.f * gpSc;
-                const ImVec4 labelC(.62f, .64f, .68f, 1.f);
-                const ImVec4 greenC(.20f, .90f, .22f, 1.f);
-                const ImVec4 redC(.92f, .32f, .26f, 1.f);
-                const ImVec4 yellowC(1.00f, .90f, .10f, 1.f);
-                const ImVec4 blueC(.25f, .72f, 1.00f, 1.f);
-                const ImU32 bgA = IM_COL32(0, 0, 0, (int)(235 * overlayBgAlpha));
+                const ImVec4 labelC = SettingsUi::TextColor();
+                const auto palette = SettingsUi::OverlayColors(g_Config.overlayColorScheme);
+                const ImVec4 greenC = palette.normal;
+                const ImVec4 redC = palette.critical;
+                const ImVec4 yellowC = palette.warning;
+                const ImVec4 blueC = palette.network;
+                const ImU32 bgA = IM_COL32(18, 18, 20, (int)(245 * overlayBgAlpha));
                 ImDrawList* dl = ImGui::GetWindowDrawList();
 
                 struct GameppVal {
@@ -12202,7 +13435,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                     ImGui::Dummy(ImVec2(width, rowH));
                     ImGui::PopID();
                     ImVec2 q(p.x + width, p.y + rowH);
-                    dl->AddRectFilled(p, q, bgA, 0.f);
+                    dl->AddRectFilled(p, q, bgA, 3.f * gpSc);
+                    dl->AddRect(p, q, IM_COL32(230, 244, 255, 28), 3.f * gpSc);
                     float x = p.x + padX;
                     const float y = p.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f;
                     ImFont* font = ImGui::GetFont();
@@ -12217,11 +13451,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 };
 
                 char fpsBuf[32] = "---";
-                if (g_etwAvailable && displayFps > 0)
+                if (displayFps > 0)
                     snprintf(fpsBuf, sizeof(fpsBuf), "%.0f", displayFps);
                 if (g_Config.showFPS) {
-                    const ImVec4 fpsColor = g_Config.customFpsColors && displayFps > 0.0f
-                        ? FpsTierColor(displayFps) : greenC;
+                    const ImVec4 fpsColor = FpsTierColor(displayFps);
                     GameppVal vals[] = {{fpsBuf, fpsColor}};
                     drawSeg("##gamepp_fps", "FPS", vals, 1);
                 }
@@ -12244,7 +13477,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                     } else {
                         snprintf(cpuTempBuf, sizeof(cpuTempBuf), "---");
                     }
-                    cpuVals[cpuN++] = {cpuTempBuf, yellowC};
+                    cpuVals[cpuN++] = {cpuTempBuf, g_cpuTempAvailable
+                        ? SettingsUi::TemperatureTone(g_cpuTemp, 75.f, 90.f, g_Config.overlayColorScheme)
+                        : SettingsUi::MutedColor()};
                 }
                 if (g_Config.showCpuFreq) {
                     if (g_cpuClockMHz > 0)
@@ -12256,7 +13491,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 if (g_Config.showCpuPower) {
                     if (g_cpuPower > 0.f) snprintf(cpuPowerBuf, sizeof(cpuPowerBuf), "%.0fW", g_cpuPower);
                     else snprintf(cpuPowerBuf, sizeof(cpuPowerBuf), "---W");
-                    cpuVals[cpuN++] = {cpuPowerBuf, ImVec4(.95f, .76f, .36f, 1.f)};
+                    cpuVals[cpuN++] = {cpuPowerBuf, palette.power};
                 }
                 if (g_Config.showCpuFan) {
                     FormatFanValue(cpuFanBuf, sizeof(cpuFanBuf), g_cpuFanRpm, g_lhwmCpuFanIsPercent);
@@ -12284,11 +13519,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                         } else {
                             snprintf(gpuTempBuf, sizeof(gpuTempBuf), "---");
                         }
-                        gpuVals[gpuN++] = {gpuTempBuf, yellowC};
+                        gpuVals[gpuN++] = {gpuTempBuf,
+                            SettingsUi::TemperatureTone(g_gpuTemp, 70.f, 85.f, g_Config.overlayColorScheme)};
                     }
                     if (g_Config.showGpuMemTemp) {
                         FormatTempCompact(gpuMemTempBuf, sizeof(gpuMemTempBuf), g_gpuMemTemp, g_Config.useFahrenheit);
-                        gpuVals[gpuN++] = {gpuMemTempBuf, ImVec4(1.00f, .62f, .35f, 1.f)};
+                        gpuVals[gpuN++] = {gpuMemTempBuf,
+                            SettingsUi::TemperatureTone(g_gpuMemTemp, 80.f, 95.f, g_Config.overlayColorScheme)};
                     }
                     if (g_Config.showGpuCoreFreq) {
                         if (g_gpuCoreClockMHz > 0)
@@ -12300,7 +13537,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                     if (g_Config.showGpuPower) {
                         if (g_gpuPower > 0.f) snprintf(gpuPowerBuf, sizeof(gpuPowerBuf), "%.0fW", g_gpuPower);
                         else snprintf(gpuPowerBuf, sizeof(gpuPowerBuf), "---W");
-                        gpuVals[gpuN++] = {gpuPowerBuf, ImVec4(.95f, .76f, .36f, 1.f)};
+                        gpuVals[gpuN++] = {gpuPowerBuf, palette.power};
                     }
                     if (g_Config.showGpuFan) {
                         FormatFanValue(gpuFanBuf, sizeof(gpuFanBuf), g_gpuFanRpm, g_lhwmGpuFanIsPercent);
@@ -12330,7 +13567,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                         if (g_Config.showVRAMPercent)
                             vals[n++] = {vramPctBuf, ColorByLoad(vramPct)};
                         if (g_Config.showVRAMUsage)
-                            vals[n++] = {vramUsedBuf, labelC};
+                            vals[n++] = {vramUsedBuf, ColorByLoad(vramPct)};
                     } else {
                         vals[n++] = {"---", labelC};
                     }
@@ -12347,12 +13584,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                     GameppVal vals[3];
                     int n = 0;
                     if (g_Config.showRAMPercent)
-                        vals[n++] = {ramPctBuf, ColorByLoad(pct)};
+                        vals[n++] = {ramPctBuf, ramTotal > 0.f
+                            ? ColorByLoad(pct) : SettingsUi::MutedColor()};
                     if (g_Config.showRAMUsage)
-                        vals[n++] = {ramUsedBuf, labelC};
+                        vals[n++] = {ramUsedBuf, ramTotal > 0.f
+                            ? ColorByLoad(pct) : SettingsUi::MutedColor()};
                     if (g_Config.showMemoryTemp) {
                         FormatTempCompact(memTempBuf, sizeof(memTempBuf), g_memoryTemp, g_Config.useFahrenheit);
-                        vals[n++] = {memTempBuf, yellowC};
+                        vals[n++] = {memTempBuf,
+                            SettingsUi::TemperatureTone(g_memoryTemp, 65.f, 80.f, g_Config.overlayColorScheme)};
                     }
                     drawSeg("##gamepp_ram", "内存", vals, n);
                 }
@@ -12365,14 +13605,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 }
                 if (g_Config.showNetworkUpload) {
                     FormatNetworkRate(networkRateBuf, sizeof(networkRateBuf), g_networkUploadBps);
-                    GameppVal vals[] = {{networkRateBuf, greenC}};
+                    GameppVal vals[] = {{networkRateBuf, blueC}};
                     drawSeg("##gamepp_net_up", "上传", vals, 1);
                 }
 
                 char diskTempBuf[32] = "";
                 if (g_Config.showDiskTemp) {
                     FormatTempCompact(diskTempBuf, sizeof(diskTempBuf), g_diskTemp, g_Config.useFahrenheit);
-                    GameppVal vals[] = {{diskTempBuf, yellowC}};
+                    GameppVal vals[] = {{diskTempBuf,
+                        SettingsUi::TemperatureTone(g_diskTemp, 60.f, 75.f, g_Config.overlayColorScheme)}};
                     drawSeg("##gamepp_disk", "SSD", vals, 1);
                 }
 
@@ -12420,33 +13661,20 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 const bool showProcLine = g_Config.showFPS && g_Config.showProcessName && g_targetProcessName[0];
                 const bool showTimeLine = g_Config.showTime;
                 const bool showMetaLine = showProcLine || showTimeLine;
-                const float lineH = ImGui::GetTextLineHeightWithSpacing();
 
                 ImGui::SetWindowFontScale(1.0f * ss);
-
-                // Full-row hit target so CTRL+drag works on labels/values (not only padding)
-                ImVec2 steamRowStart = ImGui::GetCursorPos();
-                if (ctrlHeld) {
-                    float rowH = lineH * (showMetaLine ? 2.45f : 1.55f);
-                    float rowW = ImGui::GetContentRegionAvail().x;
-                    if (rowW < 32.f)
-                        rowW = ImGui::GetWindowWidth() - ImGui::GetCursorPos().x - ImGui::GetStyle().WindowPadding.x;
-                    ImGui::InvisibleButton("##SteamBarDrag", ImVec2(rowW, rowH));
-                    ImGuiWindow* wbar = ImGui::GetCurrentWindow();
-                    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0))
-                        ImGui::StartMouseMovingWindow(wbar);
-                    ImGui::SetCursorPos(steamRowStart);
-                }
 
                 bool needSep = false;
 
                 if (g_Config.showFPS) {
                     ImGui::TextColored(labFps, "FPS");
                     ImGui::SameLine(0, hsTight);
-                    if (g_etwAvailable && displayFps > 0)
-                        ImGui::TextColored(FpsTierColor(displayFps), "%.0f", displayFps);
+                    if (displayFps > 0)
+                        ImGui::TextColored(FpsTierColor(displayFps), "%.0f",
+                                           displayFps);
                     else
-                        ImGui::TextColored(ImVec4(.50f, .50f, .55f, 1.f), "---");
+                        ImGui::TextColored(ImVec4(.50f, .50f, .55f, 1.f),
+                                           "---");
                     needSep = true;
                 }
 
@@ -12470,9 +13698,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                         if (g_cpuTempAvailable && g_cpuTemp > 0) {
                             if (anyCpuSteam) ImGui::SameLine(0, 2.f * ss);
                             float dispTemp = ToDisplayTemp(g_cpuTemp, g_Config.useFahrenheit);
-                            ImVec4 tc = g_cpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
-                                      : g_cpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                       : ImVec4(.70f, .70f, .75f, 1);
+                            ImVec4 tc = g_cpuTemp > 85 ? overlayPalette.critical
+                                : g_cpuTemp > 70 ? overlayPalette.warning : overlayPalette.normal;
                             ImGui::TextColored(tc, "%s%.0f\xC2\xB0%s", anyCpuSteam ? " " : "", dispTemp,
                                                g_Config.useFahrenheit ? "F" : "C");
                             anyCpuSteam = true;
@@ -12496,7 +13723,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                             ImGui::TextColored(sepC, "|");
                             ImGui::SameLine(0, hsTight);
                         }
-                        ImGui::TextColored(ImVec4(.85f, .78f, .55f, 1), "%.0fW", g_cpuPower);
+                        ImGui::TextColored(overlayPalette.power, "%.0fW", g_cpuPower);
                     }
                     if (wantCpuFanSt) {
                         if (anyCpuSteam) {
@@ -12535,9 +13762,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                             if (dispGpuTemp > 0) {
                                 if (anyGpuSteam) ImGui::SameLine(0, 2.f * ss);
                                 float dispTemp = ToDisplayTemp(dispGpuTemp, g_Config.useFahrenheit);
-                                ImVec4 tc = dispGpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
-                                          : dispGpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                             : ImVec4(.70f, .70f, .75f, 1);
+                                ImVec4 tc = dispGpuTemp > 85 ? overlayPalette.critical
+                                : dispGpuTemp > 70 ? overlayPalette.warning : overlayPalette.normal;
                                 ImGui::TextColored(tc, "%s%.0f\xC2\xB0%s", anyGpuSteam ? " " : "", dispTemp,
                                                    g_Config.useFahrenheit ? "F" : "C");
                                 anyGpuSteam = true;
@@ -12561,7 +13787,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                                 ImGui::TextColored(sepC, "|");
                                 ImGui::SameLine(0, hsTight);
                             }
-                            ImGui::TextColored(ImVec4(.85f, .78f, .55f, 1), "%.0fW", g_gpuPower);
+                            ImGui::TextColored(overlayPalette.power, "%.0fW", g_gpuPower);
                         }
                         if (g_Config.showGpuMemTemp) {
                             if (anyGpuSteam) {
@@ -12654,13 +13880,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                     bool wroteNetwork = false;
                     if (g_Config.showNetworkDownload) {
                         FormatNetworkRate(rateBuf, sizeof(rateBuf), g_networkDownloadBps);
-                        ImGui::TextColored(ImVec4(.48f, .78f, 1.f, 1.f), "下载 %s", rateBuf);
+                        ImGui::TextColored(overlayPalette.network, "下载 %s", rateBuf);
                         wroteNetwork = true;
                     }
                     if (g_Config.showNetworkUpload) {
                         if (wroteNetwork) ImGui::SameLine(0, hsTight);
                         FormatNetworkRate(rateBuf, sizeof(rateBuf), g_networkUploadBps);
-                        ImGui::TextColored(ImVec4(.52f, .90f, .70f, 1.f), "上传 %s", rateBuf);
+                        ImGui::TextColored(overlayPalette.network, "上传 %s", rateBuf);
                     }
                     needSep = true;
                 }
@@ -12701,11 +13927,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                 
                 // FPS
                 if (g_Config.showFPS) {
-                    if (g_etwAvailable && displayFps > 0) {
+                    if (displayFps > 0) {
                         ImGui::TextColored(FpsTierColor(displayFps),
                                            "FPS %.0f", displayFps);
                     } else {
-                        ImGui::TextColored(ImVec4(.50f,.50f,.55f,1), "FPS ---");
+                        ImGui::TextColored(ImVec4(.50f,.50f,.55f,1),
+                                           "FPS ---");
                     }
                     needSep = true;
                 }
@@ -12732,9 +13959,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
 
                         if (g_Config.showCpuTemp && hasCpuTempVal) {
                             float dispTemp = ToDisplayTemp(g_cpuTemp, g_Config.useFahrenheit);
-                            ImVec4 tc = g_cpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
-                                      : g_cpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                       : ImVec4(.70f, .70f, .75f, 1);
+                            ImVec4 tc = g_cpuTemp > 85 ? overlayPalette.critical
+                                : g_cpuTemp > 70 ? overlayPalette.warning : overlayPalette.normal;
                             if (g_Config.showCpuUsage) ImGui::SameLine(0, 2);
                             else ImGui::SameLine(0, 4);
                             ImGui::TextColored(tc, "%.0f\xC2\xB0%s", dispTemp,
@@ -12754,7 +13980,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                         }
                         if (wantCpuPwrHz && g_cpuPower > 0.f) {
                             ImGui::SameLine(0, 2);
-                            ImGui::TextColored(ImVec4(.85f, .78f, .55f, 1), " %.0fW", g_cpuPower);
+                            ImGui::TextColored(overlayPalette.power, " %.0fW", g_cpuPower);
                         }
                         if (wantCpuFanHz) {
                             ImGui::SameLine(0, 2);
@@ -12793,9 +14019,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
 
                             if (g_Config.showGpuTemp && dispGpuTemp > 0) {
                                 float dispTemp = ToDisplayTemp(dispGpuTemp, g_Config.useFahrenheit);
-                                ImVec4 tc = dispGpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
-                                          : dispGpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                             : ImVec4(.70f, .70f, .75f, 1);
+                                ImVec4 tc = dispGpuTemp > 85 ? overlayPalette.critical
+                                : dispGpuTemp > 70 ? overlayPalette.warning : overlayPalette.normal;
                                 if (g_Config.showGpuUsage) ImGui::SameLine(0, 2);
                                 else ImGui::SameLine(0, 4);
                                 ImGui::TextColored(tc, "%.0f\xC2\xB0%s", dispTemp,
@@ -12815,7 +14040,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                             }
                             if (wantGpuPwrHz && g_gpuPower > 0.f) {
                                 ImGui::SameLine(0, 2);
-                                ImGui::TextColored(ImVec4(.85f, .78f, .55f, 1), " %.0fW", g_gpuPower);
+                                ImGui::TextColored(overlayPalette.power, " %.0fW", g_gpuPower);
                             }
                             if (g_Config.showGpuMemTemp) {
                                 char tempBuf[32];
@@ -12886,12 +14111,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                     char rateBuf[48];
                     if (g_Config.showNetworkDownload) {
                         FormatNetworkRate(rateBuf, sizeof(rateBuf), g_networkDownloadBps);
-                        ImGui::TextColored(ImVec4(.48f, .78f, 1.f, 1.f), "下载 %s", rateBuf);
+                        ImGui::TextColored(overlayPalette.network, "下载 %s", rateBuf);
                     }
                     if (g_Config.showNetworkUpload) {
                         if (g_Config.showNetworkDownload) ImGui::SameLine(0, 6.f * ovSc);
                         FormatNetworkRate(rateBuf, sizeof(rateBuf), g_networkUploadBps);
-                        ImGui::TextColored(ImVec4(.52f, .90f, .70f, 1.f), "上传 %s", rateBuf);
+                        ImGui::TextColored(overlayPalette.network, "上传 %s", rateBuf);
                     }
                     needSep = true;
                 }
@@ -12930,11 +14155,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
 
                 // FPS
                 if (g_Config.showFPS) {
-                    if (g_etwAvailable && displayFps > 0) {
+                    if (displayFps > 0) {
                         ImGui::TextColored(FpsTierColor(displayFps),
                                            "FPS  %.0f", displayFps);
                     } else {
-                        ImGui::TextColored(ImVec4(.50f,.50f,.55f,1), "FPS  ---");
+                        ImGui::TextColored(ImVec4(.50f,.50f,.55f,1),
+                                           "FPS  ---");
                     }
                     // Show tracked process name
                     if (g_Config.showProcessName) {
@@ -12982,9 +14208,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                             ImGui::TextColored(ColorByLoad(cpuUsage), "CPU  %.0f%%", cpuUsage);
                         if (g_Config.showCpuTemp && hasCpuTempVal) {
                             float dispTemp = ToDisplayTemp(g_cpuTemp, g_Config.useFahrenheit);
-                            ImVec4 tc = g_cpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
-                                      : g_cpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                       : ImVec4(.70f, .70f, .75f, 1);
+                            ImVec4 tc = g_cpuTemp > 85 ? overlayPalette.critical
+                                : g_cpuTemp > 70 ? overlayPalette.warning : overlayPalette.normal;
                             if (g_Config.showCpuUsage) ImGui::SameLine();
                             else ImGui::TextColored(ImVec4(.82f, .82f, .88f, 1), "CPU  ");
                             if (!g_Config.showCpuUsage) ImGui::SameLine(0, 0);
@@ -12995,7 +14220,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                         }
 
                         if (wantCpuPwrV && g_cpuPower > 0.f)
-                            ImGui::TextColored(ImVec4(.85f, .78f, .55f, 1), "功耗  %.0f W", g_cpuPower);
+                            ImGui::TextColored(overlayPalette.power, "功耗  %.0f W", g_cpuPower);
                         if (wantCpuFanV) {
                             char fanBuf[32];
                             FormatFanValue(fanBuf, sizeof(fanBuf), g_cpuFanRpm, g_lhwmCpuFanIsPercent);
@@ -13044,9 +14269,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                                 ImGui::TextColored(ColorByLoad(dispGpuLoad), "GPU  %.0f%%", dispGpuLoad);
                             if (g_Config.showGpuTemp && dispGpuTemp > 0) {
                                 float dispTemp = ToDisplayTemp(dispGpuTemp, g_Config.useFahrenheit);
-                                ImVec4 tc = dispGpuTemp > 85 ? ImVec4(1, .3f, .3f, 1)
-                                          : dispGpuTemp > 70 ? ImVec4(1, .85f, .15f, 1)
-                                                             : ImVec4(.70f, .70f, .75f, 1);
+                                ImVec4 tc = dispGpuTemp > 85 ? overlayPalette.critical
+                                : dispGpuTemp > 70 ? overlayPalette.warning : overlayPalette.normal;
                                 if (g_Config.showGpuUsage) ImGui::SameLine();
                                 else ImGui::TextColored(ImVec4(.82f, .82f, .88f, 1), "GPU  ");
                                 if (!g_Config.showGpuUsage) ImGui::SameLine(0, 0);
@@ -13070,7 +14294,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                                 }
                             }
                             if (wantGpuPwrV && g_gpuPower > 0.f)
-                                ImGui::TextColored(ImVec4(.85f, .78f, .55f, 1), "功耗  %.0f W", g_gpuPower);
+                                ImGui::TextColored(overlayPalette.power, "功耗  %.0f W", g_gpuPower);
                             if (g_Config.showGpuMemTemp) {
                                 char tempBuf[32];
                                 FormatTempCompact(tempBuf, sizeof(tempBuf), g_gpuMemTemp, g_Config.useFahrenheit);
@@ -13135,11 +14359,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
                     char rateBuf[48];
                     if (g_Config.showNetworkDownload) {
                         FormatNetworkRate(rateBuf, sizeof(rateBuf), g_networkDownloadBps);
-                        ImGui::TextColored(ImVec4(.48f, .78f, 1.f, 1.f), "下载  %s", rateBuf);
+                        ImGui::TextColored(overlayPalette.network, "下载  %s", rateBuf);
                     }
                     if (g_Config.showNetworkUpload) {
                         FormatNetworkRate(rateBuf, sizeof(rateBuf), g_networkUploadBps);
-                        ImGui::TextColored(ImVec4(.52f, .90f, .70f, 1.f), "上传  %s", rateBuf);
+                        ImGui::TextColored(overlayPalette.network, "上传  %s", rateBuf);
                     }
                     needSep = true;
                 }
@@ -13181,6 +14405,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
     }
 
     // ═══ Cleanup ═══
+    g_Running = false;
     if (!SaveConfig(g_Config)) {
         Sleep(100);
         SaveConfig(g_Config);
@@ -13195,6 +14420,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int)
     StopWmiCpuWorker();
     ShutdownWindowsPowerCounters();
     StopEtwSession();
+    g_frameTelemetry.Shutdown();
     if (g_Mode == MODE_OVERLAY) RemoveTrayIcon();
     ReleaseHeaderIconTextures();
     ShutdownBackends();
@@ -13228,8 +14454,12 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_DESTROY:
         if (g_commandTargetHwnd.load(std::memory_order_acquire) == hWnd)
             PublishCommandTargetWindow(nullptr);
-        if (hWnd == g_hwnd && g_Mode == MODE_OVERLAY && g_Running)
+        if (hWnd == g_hwnd && g_Mode == MODE_OVERLAY && g_Running) {
+            g_overlayBounds = {};
+            g_overlayDrag = {};
+            g_isDragging = false;
             g_OverlayHostRecoveryPending = true;
+        }
         return 0;
     case WM_POWERBROADCAST:
         if (wParam == PBT_APMSUSPEND) {
@@ -13248,7 +14478,21 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     std::memory_order_relaxed);
                 g_PowerResumeSequence.fetch_add(1, std::memory_order_release);
             }
+            g_frameTelemetry.NotifyPowerResume();
+            if (g_Mode == MODE_OVERLAY) {
+                ScheduleEtwSessionRecovery("Windows power resume",
+                                           kEtwResumeRecoveryDelayMs);
+            }
             g_PowerResumePending = true;
+        }
+        return 0;
+    case WM_DISPLAYCHANGE:
+        if (g_lhwmInitFinished.load(std::memory_order_acquire))
+            ScheduleLhwmRecoveryAfterDisplayChange();
+        if (g_Mode == MODE_OVERLAY) {
+            ScheduleEtwSessionRecovery("display or graphics driver change",
+                                       kEtwResumeRecoveryDelayMs);
+            ScheduleOverlayDisplayRefresh(750, "Windows display change");
         }
         return 0;
     case WM_GETMINMAXINFO:
@@ -13272,6 +14516,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_SIZE:
         if (g_pd3dDevice && g_pSwapChain && !g_D3DRecoveryPending &&
             wParam != SIZE_MINIMIZED && LOWORD(lParam) != 0 && HIWORD(lParam) != 0) {
+            g_pd3dDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
             CleanupRenderTarget();
             const HRESULT resizeResult = g_pSwapChain->ResizeBuffers(
                 0, (UINT)LOWORD(lParam), (UINT)HIWORD(lParam),
@@ -13313,8 +14558,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             PostMessageW(hWnd, WM_NULL, 0, 0);
             // Handle the command directly
             switch (cmd) {
-                case IDM_SHOW:     g_OvlVisible = true;            break;
-                case IDM_HIDE:     g_OvlVisible = false;           break;
+                case IDM_SHOW:     SetOverlayVisibility(true, "tray show"); break;
+                case IDM_HIDE:     SetOverlayVisibility(false, "tray hide"); break;
                 case IDM_DESKTOP_ONLY:
                     g_Config.desktopOnlyMode = !g_Config.desktopOnlyMode;
                     g_trayDesktopOnlyMode.store(g_Config.desktopOnlyMode,
@@ -13337,7 +14582,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
             POINT pt; GetCursorPos(&pt);
             // Only show menu if Ctrl is held AND cursor is over the overlay
-            if (ctrlHeld && PtInRect(&g_overlayBounds, pt)) {
+            if (ctrlHeld && OverlayContainsScreenPoint(hWnd, pt)) {
                 HMENU m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, IDM_HIDE, L"隐藏覆盖层");
                 AppendMenuW(m, MF_STRING, IDM_RESET_POS, L"重置位置");
@@ -13349,7 +14594,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                                          pt.x, pt.y, 0, hWnd, nullptr);
                 DestroyMenu(m);
                 switch (cmd) {
-                    case IDM_HIDE:       g_OvlVisible = false;           break;
+                    case IDM_HIDE:       SetOverlayVisibility(false, "overlay menu"); break;
                     case IDM_RESET_POS:
                         g_Config.customX = -1.f;
                         g_Config.customY = -1.f;
@@ -13366,8 +14611,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if ((UINT)wParam == IDM_SETTINGS)
             StartSettingsTrace("tray-command");
         switch ((UINT)wParam) {
-            case IDM_SHOW:     g_OvlVisible = true;            break;
-            case IDM_HIDE:     g_OvlVisible = false;           break;
+            case IDM_SHOW:     SetOverlayVisibility(true, "tray show"); break;
+            case IDM_HIDE:     SetOverlayVisibility(false, "tray hide"); break;
+            case IDM_RESTORE_OVERLAY: QueueOverlayRestore(); break;
             case IDM_DESKTOP_ONLY:
                 g_Config.desktopOnlyMode = !g_Config.desktopOnlyMode;
                 g_trayDesktopOnlyMode.store(g_Config.desktopOnlyMode,
@@ -13406,8 +14652,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
-            case IDM_SHOW:     g_OvlVisible = true;            break;
-            case IDM_HIDE:     g_OvlVisible = false;           break;
+            case IDM_SHOW:     SetOverlayVisibility(true, "menu show"); break;
+            case IDM_HIDE:     SetOverlayVisibility(false, "menu hide"); break;
             case IDM_DESKTOP_ONLY:
                 g_Config.desktopOnlyMode = !g_Config.desktopOnlyMode;
                 g_trayDesktopOnlyMode.store(g_Config.desktopOnlyMode,
@@ -13591,9 +14837,8 @@ LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     switch (msg) {
     case WM_TRAYICON:
         if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
-            const DWORD nowMs = GetTickCount();
-            const DWORD postedMs = (DWORD)GetMessageTime();
-            menuQueueDelayMs = nowMs - postedMs;
+            menuQueueDelayMs = fpsoverlay::time::MessageQueueDelayMs(
+                fpsoverlay::time::MonotonicNowMs(), GetMessageTime());
             menuCallbackUs = PerfNowUs();
             menuVisibleUs = 0;
 
@@ -13604,6 +14849,7 @@ LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 AppendMenuW(menu, MF_STRING, IDM_HIDE, L"隐藏覆盖层");
             else
                 AppendMenuW(menu, MF_STRING, IDM_SHOW, L"显示覆盖层");
+            AppendMenuW(menu, MF_STRING, IDM_RESTORE_OVERLAY, L"恢复覆盖层显示");
             AppendMenuW(
                 menu,
                 MF_STRING |
@@ -13652,7 +14898,11 @@ LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 cmd);
             const HWND target =
                 g_commandTargetHwnd.load(std::memory_order_acquire);
-            if (cmd != 0 && IsCurrentProcessCommandWindow(target))
+            if (cmd == IDM_EXIT)
+                PostThreadMessageW(g_mainThreadId, WM_QUIT, 0, 0);
+            else if (cmd == IDM_RESTORE_OVERLAY || cmd == IDM_COPY_DIAGNOSTIC_SUMMARY)
+                PostThreadMessageW(g_mainThreadId, WM_APP_TRAY_COMMAND, (WPARAM)cmd, 0);
+            else if (cmd != 0 && IsCurrentProcessCommandWindow(target))
                 PostMessageW(target, WM_APP_TRAY_COMMAND, (WPARAM)cmd, 0);
         }
         return 0;
@@ -13661,7 +14911,10 @@ LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             menuVisibleUs = PerfNowUs();
         return 0;
     case WM_APP_TRAY_TOOLTIP:
-        lstrcpyW(g_nid.szTip, L"FPS Overlay");
+        if (!fpsoverlay::win32::CopyWideString(
+                g_nid.szTip, ARRAYSIZE(g_nid.szTip), L"FPS Overlay")) {
+            LogLine("Tray tooltip copy failed");
+        }
         if (!g_trayIconPublished || !Shell_NotifyIconW(NIM_MODIFY, &g_nid))
             RestoreTrayIcon(hWnd, false);
         return 0;
@@ -13673,20 +14926,25 @@ LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 return 0;
             const UINT originalFlags = g_nid.uFlags;
             g_nid.uFlags = NIF_INFO;
-            lstrcpynW(g_nid.szInfoTitle, L"FPS Overlay", ARRAYSIZE(g_nid.szInfoTitle));
+            const wchar_t* recoveryMessage = nullptr;
             if (status == PowerRecoveryStatus::Recovering) {
-                lstrcpynW(g_nid.szInfo, L"正在恢复监测，等待显卡和传感器稳定。",
-                          ARRAYSIZE(g_nid.szInfo));
+                recoveryMessage = L"正在恢复监测，等待显卡和传感器稳定。";
                 g_nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
             } else if (status == PowerRecoveryStatus::Recovered) {
-                lstrcpynW(g_nid.szInfo, L"监测已恢复，硬件数据已重新刷新。",
-                          ARRAYSIZE(g_nid.szInfo));
+                recoveryMessage = L"监测已恢复，硬件数据已重新刷新。";
                 g_nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
             } else {
-                lstrcpynW(g_nid.szInfo, L"监测恢复超时，请在托盘选择“重新扫描传感器”。",
-                          ARRAYSIZE(g_nid.szInfo));
+                recoveryMessage =
+                    L"监测恢复超时，请在托盘选择“重新扫描传感器”。";
                 g_nid.dwInfoFlags = NIIF_WARNING | NIIF_NOSOUND;
             }
+            const bool titleCopied = fpsoverlay::win32::CopyWideString(
+                g_nid.szInfoTitle, ARRAYSIZE(g_nid.szInfoTitle),
+                L"FPS Overlay");
+            const bool messageCopied = fpsoverlay::win32::CopyWideString(
+                g_nid.szInfo, ARRAYSIZE(g_nid.szInfo), recoveryMessage);
+            if (!titleCopied || !messageCopied)
+                LogLine("Tray recovery notification text was truncated");
             Shell_NotifyIconW(NIM_MODIFY, &g_nid);
             g_nid.uFlags = originalFlags;
         }
@@ -13744,6 +15002,9 @@ static void TrayThreadMain()
         InitializeTrayIconData(tray);
         if (!PublishTrayIcon(false))
             ScheduleTrayRestoreRetry(tray);
+    } else {
+        LogLine("Tray owner window creation failed: err=%lu",
+                static_cast<unsigned long>(GetLastError()));
     }
 
     if (g_trayReadyEvent)
