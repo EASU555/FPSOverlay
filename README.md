@@ -5,7 +5,7 @@ Windows 游戏性能监控悬浮窗。它在游戏中显示 FPS、平均 FPS、�
 ## 项目用途
 
 - 以横向游戏监控条显示实时性能数据。
-- 识别游戏进程，在“仅桌面显示”模式下避免普通应用的全屏或最大化状态被误判为游戏。
+- 识别游戏进程，并提供“不自动隐藏”“仅全屏视频”“最大化或全屏”三种显示规则。
 - 通过本地硬件传感器、NVIDIA 数据源和可选 AIDA64 共享内存读取指标。
 - 提供功耗记录、低 FPS 提醒、网络速率、开机自启、显示布局与诊断信息等本地功能。
 
@@ -19,9 +19,7 @@ Windows 游戏性能监控悬浮窗。它在游戏中显示 FPS、平均 FPS、�
 
 构建 UI-QA 后可运行 `run-headless-qa.bat`；`build-analyze.bat` 用于执行项目自有代码的严格 MSVC 静态分析。第三方文件版本与哈希见 `THIRD_PARTY_DEPENDENCIES.md`。
 
-纯界面检查使用 `build/qa/overlay_uiqa_v1.10.82.exe --ui-preview`，不启动硬件采集或写生产配置；历史报告测试夹具放在该 QA EXE 旁的 `GameSessionReports`，不要移动生产记录。统一主题入口为 `features/SettingsUi.h` 中的 `ApplyModernTheme`。监控数值配色可在「游戏内监控 → 显示效果 → 数值配色」选择十五套分层方案，其中六套为个性配色；横条预览使用示例数据，旧方案及已有选择不变。
-
-「桌面显示 → BrimDeck 灵动岛」可打开随运行包附带的独立 BrimDeck 组件。它使用自己的配置、托盘和联网选项，退出 FPSOverlay 不会关闭它；其监控页可读取 FPSOverlay 的 FPS、温度与功耗。旧版 BrimDeck 如已运行，请先退出再打开随包版本。组件许可及构建方式见 `THIRD_PARTY_DEPENDENCIES.md`。
+纯界面检查使用 `build/qa/overlay_uiqa_v1.10.91.exe --ui-preview`，不启动硬件采集或写生产配置；历史报告测试夹具放在该 QA EXE 旁的 `GameSessionReports`，不要移动生产记录。统一主题入口为 `features/SettingsUi.h` 中的 `ApplyModernTheme`。监控数值配色可在「外观与布局 → 显示效果 → 数值配色」选择十五套分层方案，其中六套为个性配色；横条预览使用示例数据，旧方案及已有选择不变。
 
 设置页可按名称或关键词搜索，页面各自保留滚动位置；底部反馈配置保存状态。游戏报告历史支持游戏名、进程名或日期筛选，点击整行查看；点击开始时间、时长或平均 FPS 表头可切换升降序，N/A 始终排在末尾。刷新保留当前报告，读取失败可重试，不会用另一场数据代替。这些交互只使用现有数据，不改变 Overlay 或统计口径。
 

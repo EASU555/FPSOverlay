@@ -346,13 +346,37 @@ size_t FeatureRegistry::GetInlineOverlayMetrics(const FeatureContext& context,
     return count;
 }
 
-bool FeatureRegistry::DrawSettings(FeatureContext& context)
+bool FeatureRegistry::DrawSettings(FeatureContext& context, SettingsPageId page, int section)
 {
     bool changed = false;
     for (auto& feature : features_) {
+        const char* title = feature->name();
+        switch (page) {
+        case SETTINGS_DESKTOP:
+            if (!dynamic_cast<GameAutoOverlayFeature*>(feature.get())) continue;
+            title = "进入游戏";
+            break;
+        case SETTINGS_GAME:
+            if (!AsResolutionScaling(feature.get())) continue;
+            break;
+        case SETTINGS_ALERTS:
+            if (!AsTemperature(feature.get()) && !AsLowFps(feature.get())) continue;
+            break;
+        case SETTINGS_POWER:
+            if (!AsLaptopPower(feature.get())) continue;
+            title = section == 2 ? "实测对比记录" : section == 1 ? "供电与功耗读数" : "功耗设置";
+            break;
+        default:
+            continue;
+        }
         ImGui::PushID(feature->configKey());
-        if (SettingsUi::BeginCard(feature->configKey(), feature->name())) {
-            changed |= feature->DrawSettings(context);
+        if (SettingsUi::BeginCard(feature->configKey(), title)) {
+            if (page == SETTINGS_POWER && section == 1)
+                AsLaptopPower(feature.get())->DrawLiveReadings(context);
+            else if (page == SETTINGS_POWER && section == 2)
+                AsLaptopPower(feature.get())->DrawComparison(context);
+            else
+                changed |= feature->DrawSettings(context);
         }
         SettingsUi::EndCard();
         ImGui::PopID();

@@ -17,17 +17,18 @@ inline ImVec4 Rgb(unsigned int hex, float alpha = 1.0f)
     return ImVec4(((hex >> 16) & 255) / 255.0f,
                   ((hex >> 8) & 255) / 255.0f, (hex & 255) / 255.0f, alpha);
 }
-inline ImVec4 Accent() { return Rgb(0x00D2FC); }
-inline ImVec4 Violet() { return Rgb(0x3B82F6); }
-inline ImVec4 Success() { return Rgb(0x42D6A4); }
-inline ImVec4 Warning() { return Rgb(0xFFB703); }
-inline ImVec4 Danger() { return Rgb(0xEF476F); }
-inline ImVec4 TextColor() { return Rgb(0xEEF0F5); }
-inline ImVec4 MutedColor() { return Rgb(0x9B9DAA); }
-inline ImVec4 Surface0() { return Rgb(0x121214); }
-inline ImVec4 Surface1() { return Rgb(0x1A1A1E, 0.98f); }
-inline ImVec4 Surface2() { return Rgb(0x222228); }
-inline ImVec4 Hairline() { return Rgb(0x2E2E36); }
+inline ImVec4 Accent() { return Rgb(0x66B2FF); }
+inline ImVec4 Action() { return Rgb(0x0066CC); }
+inline ImVec4 Violet() { return Rgb(0xBF8CFF); }
+inline ImVec4 Success() { return Rgb(0x55DA87); }
+inline ImVec4 Warning() { return Rgb(0xFFCA58); }
+inline ImVec4 Danger() { return Rgb(0xFF7069); }
+inline ImVec4 TextColor() { return Rgb(0xF5F5F7); }
+inline ImVec4 MutedColor() { return Rgb(0xB4B4BE); }
+inline ImVec4 Surface0() { return Rgb(0x19191B); }
+inline ImVec4 Surface1() { return Rgb(0x27272A); }
+inline ImVec4 Surface2() { return Rgb(0x39393E); }
+inline ImVec4 Hairline() { return Rgb(0x3A3A3F); }
 
 inline ImVec4 FrameTone(double fps)
 {
@@ -227,70 +228,54 @@ inline void ApplyModernTheme(ImGuiStyle& style, float dpiScale = 1.0f)
 {
     style = ImGuiStyle();
     ImGui::StyleColorsDark(&style);
-    style.WindowRounding = 8.0f;
-    style.ChildRounding = 6.0f;
-    style.FrameRounding = 6.0f;
-    style.PopupRounding = 6.0f;
-    style.GrabRounding = 4.0f;
-    style.TabRounding = 4.0f;
-    style.WindowBorderSize = style.ChildBorderSize = style.FrameBorderSize = 1.0f;
-    style.WindowPadding = ImVec2(16.0f, 14.0f);
-    style.FramePadding = ImVec2(8.0f, 5.0f);
-    style.ItemSpacing = ImVec2(10.0f, 8.0f);
-    style.CellPadding = ImVec2(12.0f, 8.0f);
-    style.ScrollbarSize = 10.0f;
+    style.WindowRounding = 0.0f;
+    style.ChildRounding = style.PopupRounding = 12.0f;
+    style.FrameRounding = style.GrabRounding = 8.0f;
+    style.TabRounding = 6.0f;
+    style.WindowBorderSize = style.FrameBorderSize = 0.0f;
+    style.ChildBorderSize = 1.0f;
+    style.WindowPadding = ImVec2(20.0f, 16.0f);
+    style.FramePadding = ImVec2(10.0f, 6.0f);
+    style.ItemSpacing = ImVec2(8.0f, 8.0f);
+    style.CellPadding = ImVec2(8.0f, 5.0f);
+    style.ScrollbarSize = 9.0f;
     style.AntiAliasedLines = style.AntiAliasedFill = true;
     ImVec4* c = style.Colors;
     c[ImGuiCol_Text] = TextColor();
     c[ImGuiCol_TextDisabled] = MutedColor();
     c[ImGuiCol_WindowBg] = Surface0();
-    c[ImGuiCol_ChildBg] = Surface1();
-    c[ImGuiCol_PopupBg] = Rgb(0x222228, 0.99f);
-    c[ImGuiCol_Border] = Hairline();
+    c[ImGuiCol_ChildBg] = Surface0();
+    c[ImGuiCol_PopupBg] = Surface1();
+    c[ImGuiCol_Border] = c[ImGuiCol_Separator] = Hairline();
     c[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_FrameBg] = Rgb(0x25252C);
-    c[ImGuiCol_FrameBgHovered] = Rgb(0x30333E);
-    c[ImGuiCol_FrameBgActive] = Rgb(0x164550);
-    c[ImGuiCol_CheckMark] = Rgb(0x00E5FF);
-    c[ImGuiCol_SliderGrab] = Rgb(0x00ADB5);
-    c[ImGuiCol_SliderGrabActive] = Accent();
-    c[ImGuiCol_Button] = Rgb(0x26262D);
-    c[ImGuiCol_ButtonHovered] = Rgb(0x17454E);
-    c[ImGuiCol_ButtonActive] = Rgb(0x176470);
-    c[ImGuiCol_Header] = Rgb(0x15353F);
-    c[ImGuiCol_HeaderHovered] = Rgb(0x1B424B);
-    c[ImGuiCol_HeaderActive] = Rgb(0x176470);
+    c[ImGuiCol_FrameBg] = Surface2();
+    c[ImGuiCol_FrameBgHovered] = Rgb(0x48484F);
+    c[ImGuiCol_FrameBgActive] = Rgb(0x314968);
+    c[ImGuiCol_CheckMark] = c[ImGuiCol_SliderGrab] = Accent();
+    c[ImGuiCol_SliderGrabActive] = TextColor();
+    c[ImGuiCol_Button] = Rgb(0x414146);
+    c[ImGuiCol_ButtonHovered] = Rgb(0x515157);
+    c[ImGuiCol_ButtonActive] = Rgb(0x343439);
+    c[ImGuiCol_Header] = c[ImGuiCol_TabSelected] = Rgb(0x294868);
+    c[ImGuiCol_HeaderHovered] = c[ImGuiCol_TabHovered] = Rgb(0x365878);
+    c[ImGuiCol_HeaderActive] = Action();
     c[ImGuiCol_Tab] = Surface1();
-    c[ImGuiCol_TabHovered] = Rgb(0x1B424B);
-    c[ImGuiCol_TabSelected] = Rgb(0x15353F);
     c[ImGuiCol_TabSelectedOverline] = Accent();
     c[ImGuiCol_TitleBg] = Surface0();
     c[ImGuiCol_TitleBgActive] = Surface1();
-    c[ImGuiCol_Separator] = Hairline();
-    c[ImGuiCol_SeparatorHovered] = Accent();
-    c[ImGuiCol_SeparatorActive] = Rgb(0x00E5FF);
-    c[ImGuiCol_ScrollbarBg] = Surface0();
-    c[ImGuiCol_ScrollbarGrab] = Rgb(0x444450);
-    c[ImGuiCol_ScrollbarGrabHovered] = Rgb(0x00ADB5);
-    c[ImGuiCol_ScrollbarGrabActive] = Accent();
-    c[ImGuiCol_TableHeaderBg] = Rgb(0x24242B);
-    c[ImGuiCol_TableBorderStrong] = Hairline();
-    c[ImGuiCol_TableBorderLight] = Rgb(0x2E2E36, 0.5f);
-    c[ImGuiCol_TableRowBg] = Rgb(0x1A1A1E, 0.4f);
-    c[ImGuiCol_TableRowBgAlt] = Rgb(0x2E2E36, 0.36f);
-    c[ImGuiCol_TextSelectedBg] = Rgb(0x3B82F6, 0.35f);
-    c[ImGuiCol_NavCursor] = Rgb(0x00E5FF);
-    c[ImGuiCol_PlotLines] = Accent();
-    c[ImGuiCol_PlotLinesHovered] = Rgb(0x00E5FF);
-    c[ImGuiCol_PlotHistogram] = Rgb(0x00ADB5);
-    c[ImGuiCol_PlotHistogramHovered] = Accent();
-    // BrimDeck-style neutral surfaces for the settings and report pages.
-    c[ImGuiCol_WindowBg] = Rgb(0x080808);
-    c[ImGuiCol_ChildBg] = Rgb(0x111113);
-    c[ImGuiCol_PopupBg] = Rgb(0x18181A);
-    c[ImGuiCol_FrameBg] = Rgb(0x202022);
-    c[ImGuiCol_Button] = Rgb(0x262628);
-    c[ImGuiCol_Border] = Rgb(0x343438);
+    c[ImGuiCol_SeparatorHovered] = c[ImGuiCol_SeparatorActive] = Accent();
+    c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_ScrollbarGrab] = Rgb(0x636369);
+    c[ImGuiCol_ScrollbarGrabHovered] = Rgb(0x898990);
+    c[ImGuiCol_ScrollbarGrabActive] = MutedColor();
+    c[ImGuiCol_TableHeaderBg] = Surface2();
+    c[ImGuiCol_TableBorderStrong] = c[ImGuiCol_TableBorderLight] = Hairline();
+    c[ImGuiCol_TableRowBg] = Rgb(0x27272A, 0.4f);
+    c[ImGuiCol_TableRowBgAlt] = Rgb(0x39393E, 0.36f);
+    c[ImGuiCol_TextSelectedBg] = Rgb(0x0A84FF, 0.4f);
+    c[ImGuiCol_NavCursor] = Accent();
+    c[ImGuiCol_PlotLines] = c[ImGuiCol_PlotHistogram] = Accent();
+    c[ImGuiCol_PlotLinesHovered] = c[ImGuiCol_PlotHistogramHovered] = TextColor();
     style.ScaleAllSizes(dpiScale);
 }
 
@@ -367,37 +352,40 @@ inline bool CheckboxRow(const char* label, bool* value, const char* help = nullp
             *value = !*value;
             changed = true;
         }
-        const float width = ImGui::GetFrameHeight() + ImGui::GetFontSize() * 3.4f;
+        const float scale = ImGui::GetFontSize() / 17.0f;
+        const float width = 38.0f * scale;
+        const float height = 22.0f * scale;
+        const float hitHeight = (std::max)(ImGui::GetFrameHeight(), 28.0f * scale);
         const float available = ImGui::GetContentRegionAvail().x;
-        const bool showBadge = available >= width;
-        const float controlsWidth = showBadge ? width : ImGui::GetFrameHeight();
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
-            (std::max)(0.0f, available - controlsWidth));
-        changed |= ImGui::Checkbox("##value", value);
-        if (showBadge) {
-            ImGui::SameLine(0.0f, 6.0f);
-            const ImVec2 pos = ImGui::GetCursorScreenPos();
-            const ImVec2 size(ImGui::GetFontSize() * 2.9f, ImGui::GetFrameHeight());
-            if (ImGui::InvisibleButton("##state", size)) {
-                *value = !*value;
-                changed = true;
-            }
-            if (ImGui::IsItemHovered())
-                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-            ImGui::GetWindowDrawList()->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y),
-                ImGui::ColorConvertFloat4ToU32(*value ? Rgb(0x00ADB5, 0.14f) : Surface2()), 6.0f);
-            const char* state = *value ? "开启" : "关闭";
-            ImGui::GetWindowDrawList()->AddText(
-                ImVec2(pos.x + (size.x - ImGui::CalcTextSize(state).x) * 0.5f,
-                       pos.y + ImGui::GetStyle().FramePadding.y),
-                ImGui::GetColorU32(*value ? Accent() : MutedColor()), state);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (std::max)(0.0f, available - width));
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        if (ImGui::InvisibleButton("##value", ImVec2(width, hitHeight), ImGuiButtonFlags_EnableNav)) {
+            *value = !*value;
+            changed = true;
         }
+        const bool hovered = ImGui::IsItemHovered();
+        if (hovered)
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        const ImVec4 track = *value ? (hovered ? Rgb(0x409CFF) : Rgb(0x0A84FF))
+                                    : (hovered ? Rgb(0x797981) : Rgb(0x606068));
+        const float r = height * 0.5f;
+        const float y = pos.y + hitHeight * 0.5f;
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(ImVec2(pos.x, y - r), ImVec2(pos.x + width, y + r),
+                            ImGui::GetColorU32(track), r);
+        const float x = pos.x + (*value ? width - r : r);
+        const float knob = r - (ImGui::IsItemActive() ? 3.0f : 2.0f) * scale;
+        draw->AddCircleFilled(ImVec2(x, y + scale), knob, ImGui::GetColorU32(Rgb(0, 0.18f)));
+        draw->AddCircleFilled(ImVec2(x, y), knob, ImGui::GetColorU32(Rgb(0xFFFFFF)));
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("%s", *value ? "已开启" : "已关闭");
         EndControlRow();
     }
     return changed;
 }
 
-inline bool SearchField(const char* id, const char* hint, char* text, size_t capacity)
+inline bool SearchField(const char* id, const char* hint, char* text, size_t capacity,
+                        bool* submitted = nullptr)
 {
     ImGui::PushID(id);
     const float clearSize = ImGui::GetFrameHeight();
@@ -405,7 +393,11 @@ inline bool SearchField(const char* id, const char* hint, char* text, size_t cap
     ImGui::SetNextItemWidth(hasText
         ? (std::max)(1.0f, ImGui::GetContentRegionAvail().x - clearSize -
                            ImGui::GetStyle().ItemSpacing.x) : -1.0f);
-    bool changed = ImGui::InputTextWithHint("##search", hint, text, capacity);
+    const bool entered = ImGui::InputTextWithHint("##search", hint, text, capacity,
+        submitted ? ImGuiInputTextFlags_EnterReturnsTrue : ImGuiInputTextFlags_None);
+    if (submitted)
+        *submitted = entered && text[0] != '\0';
+    bool changed = ImGui::IsItemEdited();
     if (hasText) {
         ImGui::SameLine();
         if (ImGui::Button("X##clear", ImVec2(clearSize, clearSize))) {
@@ -446,11 +438,12 @@ inline void ElidedText(const char* text, const ImVec4& color = TextColor())
 }
 
 inline bool SliderIntRow(const char* title, const char* id, int* value,
-                         int min, int max, const char* format = "%d")
+                         int min, int max, const char* format = "%d",
+                         ImGuiSliderFlags flags = ImGuiSliderFlags_None)
 {
     bool changed = false;
     if (BeginControlRow(title)) {
-        changed = ImGui::SliderInt(id, value, min, max, format);
+        changed = ImGui::SliderInt(id, value, min, max, format, flags);
         EndControlRow();
     }
     return changed;
@@ -476,8 +469,8 @@ inline bool SegmentedBool(const char* label, bool* value,
             for (int i = 0; i < 2; ++i) {
                 ImGui::TableNextColumn();
                 const bool selected = *value == (i == 1);
-                ImGui::PushStyleColor(ImGuiCol_Button, selected ? Rgb(0x17515C) : Surface2());
-                ImGui::PushStyleColor(ImGuiCol_Text, selected ? Accent() : MutedColor());
+                ImGui::PushStyleColor(ImGuiCol_Button, selected ? Action() : Surface2());
+                ImGui::PushStyleColor(ImGuiCol_Text, selected ? TextColor() : MutedColor());
                 if (ImGui::Button(i == 1 ? onText : offText, ImVec2(-1.0f, 0.0f))) {
                     const bool next = i == 1;
                     changed = *value != next;
@@ -516,7 +509,8 @@ inline void AreaSegment(ImDrawList* draw, ImVec2 a, ImVec2 b, float bottom, ImVe
 
 inline bool BeginCard(const char* id, const char* title, const char* subtitle = nullptr)
 {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 14.0f));
+    const float scale = ImGui::GetFontSize() / 17.0f;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f * scale, 12.0f * scale));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, Surface1());
     ImGui::PushStyleColor(ImGuiCol_Border, Hairline());
@@ -526,32 +520,18 @@ inline bool BeginCard(const char* id, const char* title, const char* subtitle = 
             ImGuiChildFlags_AlwaysUseWindowPadding,
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     if (visible) {
-        const ImVec2 child = ImGui::GetWindowPos();
-        const float headerWidth = ImGui::GetContentRegionAvail().x;
-        ImGui::GetWindowDrawList()->AddRectFilled(
-            ImVec2(child.x + 1.0f, child.y + 1.0f),
-            ImVec2(child.x + 34.0f, child.y + 3.0f),
-            ImGui::ColorConvertFloat4ToU32(Accent()));
+        ImGui::PushFont(nullptr, 19.0f * scale);
         ImGui::TextColored(TextColor(), "%s", title);
+        ImGui::PopFont();
         if (subtitle && subtitle[0]) {
-            const float inlineWidth = ImGui::CalcTextSize(title).x +
-                ImGui::CalcTextSize(subtitle).x + ImGui::GetStyle().ItemSpacing.x + 18.0f;
-            if (inlineWidth <= headerWidth) {
-                ImGui::SameLine(0.0f, 12.0f);
-                ImGui::TextColored(MutedColor(), "%s", subtitle);
-            } else {
-                ImGui::PushStyleColor(ImGuiCol_Text, MutedColor());
-                ImGui::TextWrapped("%s", subtitle);
-                ImGui::PopStyleColor();
-            }
+            if (ImGui::CalcTextSize(subtitle).x + ImGui::GetItemRectSize().x + 12.0f * scale <=
+                ImGui::GetContentRegionAvail().x)
+                ImGui::SameLine(0.0f, 12.0f * scale);
+            ImGui::PushStyleColor(ImGuiCol_Text, MutedColor());
+            ImGui::TextWrapped("%s", subtitle);
+            ImGui::PopStyleColor();
         }
-        ImGui::Dummy(ImVec2(0.0f, 2.0f));
-        const ImVec2 lineStart = ImGui::GetCursorScreenPos();
-        ImGui::GetWindowDrawList()->AddLine(
-            lineStart,
-            ImVec2(lineStart.x + ImGui::GetContentRegionAvail().x, lineStart.y),
-            ImGui::ColorConvertFloat4ToU32(Hairline()));
-        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        ImGui::Separator();
     }
     return visible;
 }
@@ -621,10 +601,10 @@ inline void Status(const char* label, const char* value, bool good)
 
 inline bool PrimaryButton(const char* label, const ImVec2& size = ImVec2(0.0f, 0.0f))
 {
-    ImGui::PushStyleColor(ImGuiCol_Button, Rgb(0x00ADB5));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Accent());
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, Rgb(0x00ADB5));
-    ImGui::PushStyleColor(ImGuiCol_Text, Rgb(0x07181B));
+    ImGui::PushStyleColor(ImGuiCol_Button, Action());
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, Rgb(0x0071E3));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, Rgb(0x0054AA));
+    ImGui::PushStyleColor(ImGuiCol_Text, Rgb(0xFFFFFF));
     const bool pressed = ImGui::Button(label, size);
     ImGui::PopStyleColor(4);
     return pressed;

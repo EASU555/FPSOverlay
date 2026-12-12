@@ -1,13 +1,5 @@
 # 第三方依赖锁定清单
 
-## BrimDeck 组件（v1.10.79）
-
-- 来源：`https://github.com/MoFeng2223/BrimDeck`，固定提交 `01e8bb7077245cc933b032c635409b283597faf2`，源码位于 `third_party/BrimDeck`。
-- 许可证：Apache-2.0，组件内保留 `LICENSE` 和 `ThirdPartyNotices.txt`；系统监控页来自 ftop，MIT 许可。组件和 .NET 运行时的其他依赖许可见其第三方声明和发布文件。
-- 本地唯一源码改动：`App.xaml.cs` 在带 `--fpsoverlay-companion` 时不自动迁移已有 BrimDeck 自启动注册路径。原有音乐、AI、监控和配置模块未改。
-- 构建：官方 .NET 10 SDK 10.0.403，`dotnet publish src/BrimDeck/BrimDeck.csproj -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=false -p:SourceRevisionId=01e8bb7077245cc933b032c635409b283597faf2`。SDK 使用微软发行元数据的 SHA-512 验证。其 NuGet 依赖及运行时仍依赖包源和 SDK 解析，未建立完整锁文件。
-- 本次组件 `BrimDeck.exe` SHA-256：`97831D41D39755FCF05FA4414CDA86E6B26EC6489CD951D1E75DBAFF43C90AD4`；`BrimDeck.dll` SHA-256：`E8B35D26C67CC0FB3A3FB5FDACDF3F7F0C09112A5D58A7D07DA303573319011D`。运行依赖不止这个 EXE，必须保留整个 `BrimDeck` 目录。版本信息中的提交号代表上游基线，本地修改另见上文。
-
 本清单记录 v1.10.64 源码基线中实际随仓库保存或参与链接的第三方文件。本轮只建立基线，不升级依赖。CI 使用 `tools/verify-dependencies.ps1` 校验下列文件的 SHA-256。
 
 ## Dear ImGui

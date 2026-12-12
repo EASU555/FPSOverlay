@@ -1,4 +1,5 @@
 #include "LaptopPowerFeature.h"
+#include "PowerModel.h"
 
 #include "../src/Win32Support.h"
 #include "../src/MonotonicClock.h"
@@ -87,7 +88,11 @@ static float EstimateFanPower(float rpm, float maxPowerW)
     return 0.15f + (maxPowerW - 0.15f) * std::pow(ratio, 2.6f);
 }
 
+namespace model = fpsoverlay::power;
+
 struct FusionEstimate {
+    bool measuredCpu = false;
+    bool measuredGpu = false;
     bool valid = false;
     float totalW = 0.0f;
     float cpuSocW = 0.0f;
@@ -102,22 +107,8 @@ struct FusionEstimate {
     int confidence = 0;
 };
 
-// G815LR AC outlet calibration combines the 2026-06-23 stable-load fit with
-// 50 time-aligned wall-meter readings from the 2026-08-09 comparison session.
-// Transition samples are used to tune response speed, not to force one affine
-// line through sensors and a wall meter that have different physical latency.
-constexpr float kG815OutletScale = 1.02255f;
-constexpr float kG815OutletOffsetW = 24.38f;
+// Historical stable-load residual. Not a statistical bound during transitions.
 constexpr float kG815OutletStableMaeW = 5.1f;
-constexpr float kG815MediumTransitionW = 12.0f;
-constexpr float kG815FastTransitionW = 22.0f;
-constexpr float kG815MediumTransitionAlpha = 0.10f;
-constexpr float kG815FastTransitionAlpha = 0.70f;
-
-static float ApplyG815OutletCalibration(float internalEstimateW)
-{
-    return internalEstimateW * kG815OutletScale + kG815OutletOffsetW;
-}
 
 static bool ValidPowerReading(float value)
 {
@@ -131,49 +122,45 @@ static float FiniteClamp(float value, float low, float high, float fallback)
 
 static bool FusionSensorsStale(const FeatureContext& context)
 {
-    const bool comparisonFresh = context.hasPowerSensorSample &&
-        context.powerSensorSampleAgeMs <= 1500ULL;
-    return context.hardwareSensorDataStale && !comparisonFresh;
+    if (context.powerSampleInvalidated)
+        return true;
+    if (context.powerSampleFromComparison)
+        return !context.hasPowerSensorSample ||
+               context.powerSensorSampleAgeMs > model::comparisonExpiryMs;
+    return context.hardwareSensorDataStale;
 }
 
-// Preserve the calibrated 250ms response while measuring decay in elapsed time.
-static float TimedBlendAlpha(float referenceAlpha, float elapsedSeconds)
+static float GenericAlpha(float baseAlpha, float rawValue, float smoothedValue)
 {
-    if (!std::isfinite(elapsedSeconds) || elapsedSeconds <= 0.0f)
-        return 0.0f;
-    return -std::expm1(std::log1p(-referenceAlpha) * elapsedSeconds / 0.25f);
-}
-
-static float EstimateSmoothingAlpha(float baseAlpha,
-                                    float rawValue,
-                                    float smoothedValue,
-                                    bool fastTransientResponse,
-                                    float elapsedSeconds = 0.25f)
-{
-    float alpha = baseAlpha;
-    const float delta = std::fabs(rawValue - smoothedValue);
-    if (fastTransientResponse) {
-        if (delta >= kG815FastTransitionW)
-            alpha = (std::max)(alpha, TimedBlendAlpha(kG815FastTransitionAlpha, elapsedSeconds));
-        else if (delta >= kG815MediumTransitionW)
-            alpha = (std::max)(alpha, TimedBlendAlpha(kG815MediumTransitionAlpha, elapsedSeconds));
-        return alpha;
-    }
-
     const float largeChangeW = (std::max)(18.0f, rawValue * 0.22f);
-    if (delta > largeChangeW)
-        alpha = (std::min)(0.65f, alpha * 1.35f);
-    return alpha;
+    if (std::fabs(rawValue - smoothedValue) > largeChangeW)
+        return (std::max)(baseAlpha, (std::min)(0.65f, baseAlpha * 1.35f));
+    return baseAlpha;
 }
 
 #if defined(FPSOVERLAY_UI_QA)
 static bool RunG815PowerModelSelfTest()
 {
-    const float calibrated100W = ApplyG815OutletCalibration(100.0f);
-    return std::fabs(calibrated100W - 126.635f) < 0.01f &&
-           std::fabs(EstimateSmoothingAlpha(0.05f, 105.0f, 100.0f, true) - 0.05f) < 0.001f &&
-           std::fabs(EstimateSmoothingAlpha(0.05f, 115.0f, 100.0f, true) - 0.10f) < 0.001f &&
-           std::fabs(EstimateSmoothingAlpha(0.05f, 130.0f, 100.0f, true) - 0.70f) < 0.001f;
+    if (std::fabs(model::OutletWatts(100, 40) - 126.635f) > 0.01f ||
+        model::OutletCorrection(80) != 0 || model::OutletCorrection(105) != -1.5f ||
+        model::OutletCorrection(150) != -3 || model::OutletCorrection(300) != -3 ||
+        model::OutletCorrection(std::numeric_limits<float>::quiet_NaN()) != 0 ||
+        model::ConsumeSnapshot(7, 7, true, true, 100) ||
+        model::ConsumeSnapshot(8, 7, false, true, 4) ||
+        model::ConsumeSnapshot(8, 7, false, false, 100) ||
+        !model::ConsumeSnapshot(8, 7, false, true, -30) ||
+        !model::ConsumeSnapshot(0, 0, true, true, 0))
+        return false;
+    for (const float sign : {-1.0f, 1.0f}) {
+        float last = 0;
+        for (int i = 0; i <= 500; ++i) {
+            const float a = model::OutletAlpha(sign * i / 10.0f, 0.25f, 5);
+            if (!std::isfinite(a) || a < last || a > 1 || (i && a - last > 0.004f))
+                return false;
+            last = a;
+        }
+    }
+    return true;
 }
 #endif
 
@@ -190,15 +177,19 @@ static FusionEstimate BuildFusionEstimate(const FeatureContext& context)
     if (FusionSensorsStale(context) || (!hasCpu && !hasPlatform && !hasDiscrete && !hasGpu))
         return out;
 
+    out.measuredCpu = hasCpu || hasPlatform;
+    out.measuredGpu = hasDiscrete || hasGpu;
     float cpuPackage = hasCpu
         ? context.cpuPackagePowerW
         : 0.0f;
+    if (!hasCpu && hasPlatform)
+        cpuPackage = context.cpuPlatformPowerW;
     if (cpuPackage <= 0.0f)
         cpuPackage = 4.0f + FiniteClamp(context.cpuUsage, 0.0f, 100.0f, 0.0f) * 1.35f;
 
     bool platformDomainUsed = false;
     out.cpuSocW = cpuPackage;
-    if (hasPlatform && context.cpuPlatformPowerW >= cpuPackage * 0.85f) {
+    if (hasPlatform && context.cpuPlatformPowerW >= cpuPackage) {
         out.cpuSocW = (std::max)(cpuPackage, context.cpuPlatformPowerW);
         platformDomainUsed = true;
     }
@@ -217,7 +208,7 @@ static FusionEstimate BuildFusionEstimate(const FeatureContext& context)
         out.gpuW = context.discreteGpuPowerW;
     } else if (hasGpu) {
         out.gpuW = context.gpuPowerW;
-    } else if (context.hasGpuUsage && context.gpuPowerIsDiscrete && context.gpuUsage > 1.0f) {
+    } else if (context.hasGpuUsage && context.gpuPowerIsDiscrete && std::isfinite(context.gpuUsage) && context.gpuUsage > 1.0f) {
         out.gpuW = 5.0f + FiniteClamp(context.gpuUsage, 0.0f, 100.0f, 0.0f) * 1.30f;
     }
 
@@ -257,7 +248,7 @@ static FusionEstimate BuildFusionEstimate(const FeatureContext& context)
     out.confidence = g815 ? 45 : 20;
     out.confidence += hasCpu ? 18 : 5;
     out.confidence += hasDiscrete ? 15 : (hasGpu ? 8 : 3);
-    out.confidence += (hasPlatform || hasMemory) ? 4 : 0;
+    out.confidence += (platformDomainUsed || hasMemory) ? 4 : 0;
     out.confidence += context.hasDisplayBrightness && std::isfinite(context.displayBrightnessPercent) ? 5 : 0;
     out.confidence += (context.cpuFanRpm > 0.0f || context.gpuFanRpm > 0.0f) ? 4 : 0;
     out.confidence += context.diskCount > 0 ? 4 : 0;
@@ -292,14 +283,31 @@ bool LaptopPowerFeature::RunHeadlessSelfTests()
     context->hardwareSensorDataStale = true;
     if (BuildFusionEstimate(*context).valid)
         return false;
+    context->powerSampleFromComparison = true;
     context->hasPowerSensorSample = true;
     context->powerSensorSampleAgeMs = 200;
     if (!BuildFusionEstimate(*context).valid)
         return false;
-    context->powerSensorSampleAgeMs = 1501;
+    context->powerSensorSampleAgeMs = model::comparisonExpiryMs + 1;
     if (BuildFusionEstimate(*context).valid)
         return false;
     context->hardwareSensorDataStale = false;
+    if (BuildFusionEstimate(*context).valid)
+        return false;
+    context->powerSampleFromComparison = false;
+    context->powerSampleInvalidated = true;
+    if (BuildFusionEstimate(*context).valid)
+        return false;
+    context->powerSampleInvalidated = false;
+    context->powerSensorSampleAgeMs = 0;
+    context->hasCpuPlatformPower = true;
+    context->cpuPlatformPowerW = 55;
+    context->cpuUsage = 100;
+    context->hasCpuPackagePower = false;
+    if (BuildFusionEstimate(*context).cpuSocW != 55)
+        return false;
+    context->hasCpuPlatformPower = false;
+    context->hasCpuPackagePower = true;
     context->discreteGpuPowerW = std::numeric_limits<float>::quiet_NaN();
     context->hasGpuUsage = true;
     context->gpuUsage = 100.0f;
@@ -338,12 +346,98 @@ bool LaptopPowerFeature::RunHeadlessSelfTests()
     slow.SmoothEstimate(100, EstimateSource::Fusion, 32000, true, true, true);
     const float rise = slow.SmoothEstimate(200, EstimateSource::Fusion, 34000, true, false, true);
     const float fall = slow.SmoothEstimate(100, EstimateSource::Fusion, 36000, true, false, true);
-    if (rise < 199.9f || rise > 200.0f || fall < 100.0f || fall > 100.1f)
+    if (rise < 199.5f || rise > 200.0f || fall < 100.0f || fall > 128.0f)
+        return false;
+    if (slow.SmoothEstimate(100, EstimateSource::Fusion, 38000, true, false, true) > 108 ||
+        slow.SmoothEstimate(90, EstimateSource::Fusion, 39000, false, false, true) < 100)
         return false;
     slow.smoothSeconds_ = 0;
-    if (slow.SmoothEstimate(123, EstimateSource::Fusion, 36250, true, false, true) != 123)
+    if (slow.SmoothEstimate(123, EstimateSource::Fusion, 40000, true, false, true) != 123)
         return false;
-    return true;
+
+    // Exercise production source selection without starting a real battery worker.
+    LaptopPowerFeature live;
+    live.shuttingDown_.store(true);
+    auto reset = [&]() {
+        *context = FeatureContext{};
+        context->acOnline = true;
+        context->isRogStrixG815LR = true;
+        context->hasPowerSensorSample = true;
+        context->powerSensorSampleSequence = 1;
+        context->hasCpuPackagePower = true;
+        context->cpuPackagePowerW = 30;
+        context->hasDiscreteGpuPower = true;
+        context->discreteGpuPowerW = 135;
+    };
+    reset();
+    live.Update(*context);
+    const float initial = context->estimatedSystemPowerW;
+    if (!context->systemPowerEstimated || initial < 165 || initial > 250)
+        return false;
+    reset();
+    context->cpuPackagePowerW = 90;
+    live.lastModelSampleTick_ = 0;
+    live.Update(*context);
+    if (context->estimatedSystemPowerW != initial)
+        return false;
+    reset();
+    context->hasDiscreteGpuPower = false;
+    context->gpuPowerIsDiscrete = false;
+    context->hasGpuPower = true;
+    context->gpuPowerW = 25;
+    context->powerSensorSampleSequence = 2;
+    if (KnownComponentsPower(*context) != 30)
+        return false;
+    live.Update(*context);
+    if (context->systemPowerEstimateConfidence > 55)
+        return false;
+    reset();
+    context->powerSampleInvalidated = true;
+    live.Update(*context);
+    if (context->hasEstimatedSystemPower || KnownComponentsPower(*context) != 0)
+        return false;
+    reset();
+    context->hasAcInputPower = true;
+    context->acInputPowerW = 120;
+    context->hasBatteryChargePower = true;
+    context->batteryChargePowerW = 20;
+    live.Update(*context);
+    if (context->estimatedSystemPowerW != 100 || !context->systemPowerEstimated)
+        return false;
+    reset();
+    context->hasAcInputPower = true;
+    context->acInputPowerW = 10;
+    context->hasBatteryChargePower = true;
+    context->batteryChargePowerW = 30;
+    live.Update(*context);
+    if (context->estimatedSystemPowerW != initial || context->systemPowerEstimateConfidence > 65)
+        return false;
+    reset();
+    context->hasEstimatedSystemPower = true;
+    context->estimatedSystemPowerW = 142;
+    context->hasAcInputPower = true;
+    context->acInputPowerW = 111;
+    live.Update(*context);
+    if (context->estimatedSystemPowerW != 142 || context->systemPowerEstimated ||
+        live.acCalibration_.samples != 0)
+        return false;
+    reset();
+    live.pendingBatteryResult_.epoch = live.batteryEpoch_;
+    live.pendingBatteryResult_.sampledAtMs = fpsoverlay::time::MonotonicNowMs();
+    live.pendingBatteryResult_.hasDischarge = true;
+    live.pendingBatteryResult_.dischargeW = 90;
+    live.pendingBatteryResultReady_ = true;
+    context->acOnline = false;
+    context->hasBatteryDischargePower = true;
+    context->batteryDischargePowerW = 48;
+    live.Update(*context);
+    if (context->estimatedSystemPowerW != 48 || context->systemPowerEstimated ||
+        live.batteryCalibration_.samples != 0)
+        return false;
+    reset();
+    live.allowEstimatedSystemPower_ = false;
+    live.Update(*context);
+    return !context->hasEstimatedSystemPower;
 }
 #endif
 
@@ -433,9 +527,16 @@ bool LaptopPowerFeature::ValidLaptopPower(float value)
 
 float LaptopPowerFeature::KnownComponentsPower(const FeatureContext& context)
 {
-    return (context.hasCpuPackagePower ? context.cpuPackagePowerW : 0.0f) +
-           (context.hasDiscreteGpuPower ? context.discreteGpuPowerW :
-            (context.hasGpuPower ? context.gpuPowerW : 0.0f));
+    if (FusionSensorsStale(context))
+        return 0;
+    const float cpu = context.hasCpuPackagePower && ValidPowerReading(context.cpuPackagePowerW)
+        ? context.cpuPackagePowerW : 0.0f;
+    // Integrated graphics are already in the processor package.
+    const float discrete = context.hasDiscreteGpuPower && ValidPowerReading(context.discreteGpuPowerW)
+        ? context.discreteGpuPowerW
+        : context.gpuPowerIsDiscrete && context.hasGpuPower && ValidPowerReading(context.gpuPowerW)
+        ? context.gpuPowerW : 0.0f;
+    return cpu + discrete;
 }
 
 void LaptopPowerFeature::WriteDebugAvailability(const FeatureContext& context)
@@ -474,6 +575,8 @@ void LaptopPowerFeature::UpdateFusionCalibration(CalibrationState& state,
     if (!std::isfinite(targetOffset))
         return;
 
+    if (std::fabs(targetOffset) > (std::max)(30.0f, referenceW * 0.4f))
+        return; // Invalid domain or unmatched load transient, including the first sample.
     if (state.samples == 0) {
         // Do not trust one measurement completely, but allow calibration to
         // converge beyond any fixed offset range over subsequent samples.
@@ -519,13 +622,10 @@ float LaptopPowerFeature::SmoothEstimate(float rawValue,
     const float elapsedSeconds = lastSmoothTick_ > 0
         ? (float)elapsedMs / 1000.0f
         : (float)samplingMs_ / 1000.0f;
-    const float referenceAlpha = 0.25f / static_cast<float>((std::max)(1, smoothSeconds_));
-    float alpha = TimedBlendAlpha(referenceAlpha, elapsedSeconds);
-
-    // Preserve small-noise smoothing, but let the calibrated G815LR model follow
-    // real load transitions before the five-second filter creates visible lag.
-    alpha = EstimateSmoothingAlpha(
-        alpha, rawValue, smoothedPowerW_, fastTransientResponse, elapsedSeconds);
+    const float alpha = fastTransientResponse
+        ? model::OutletAlpha(rawValue - smoothedPowerW_, elapsedSeconds, smoothSeconds_)
+        : GenericAlpha(model::TimedAlpha(0.25f / static_cast<float>(smoothSeconds_), elapsedSeconds),
+                       rawValue, smoothedPowerW_);
 
     smoothedPowerW_ += (rawValue - smoothedPowerW_) * alpha;
     smoothedSource_ = source;
@@ -670,8 +770,9 @@ void LaptopPowerFeature::ApplyCompletedBatteryPoll()
             ready = true;
         }
     }
-    if (!ready)
+    if (!ready || result.epoch != batteryEpoch_)
         return;
+    cachedBatteryTick_ = result.sampledAtMs;
 
     cachedBatteryStatusAvailable_ = result.statusAvailable;
     cachedBatteryIdle_ = result.idle;
@@ -697,6 +798,7 @@ void LaptopPowerFeature::ScheduleBatteryPoll()
                 return;
             }
         }
+        requestedBatteryEpoch_ = batteryEpoch_;
         batteryPollRequested_ = true;
     }
     batteryPollCv_.notify_one();
@@ -705,6 +807,7 @@ void LaptopPowerFeature::ScheduleBatteryPoll()
 void LaptopPowerFeature::BatteryPollWorkerMain()
 {
     for (;;) {
+        unsigned long long epoch = 0;
         {
             std::unique_lock<std::mutex> lock(batteryPollMutex_);
             batteryPollCv_.wait(lock, [this]() {
@@ -713,12 +816,15 @@ void LaptopPowerFeature::BatteryPollWorkerMain()
             });
             if (shuttingDown_.load(std::memory_order_acquire))
                 break;
+            epoch = requestedBatteryEpoch_;
             batteryPollRequested_ = false;
             batteryPollInFlight_.store(true, std::memory_order_release);
         }
 
         try {
-            const BatteryRateResult result = QueryWindowsBatteryRate();
+            BatteryRateResult result = QueryWindowsBatteryRate();
+            result.epoch = epoch;
+            result.sampledAtMs = fpsoverlay::time::MonotonicNowMs();
             if (!shuttingDown_.load(std::memory_order_acquire)) {
                 std::lock_guard<std::mutex> lock(batteryResultMutex_);
                 pendingBatteryResult_ = result;
@@ -736,7 +842,6 @@ void LaptopPowerFeature::Update(FeatureContext& context)
     if (!enabled_)
         return;
 
-    ApplyCompletedBatteryPoll();
 
     const bool hasDirectSystemPower = context.hasEstimatedSystemPower && !context.systemPowerEstimated &&
                                       ValidLaptopPower(context.estimatedSystemPowerW);
@@ -746,7 +851,17 @@ void LaptopPowerFeature::Update(FeatureContext& context)
     const unsigned long long now = fpsoverlay::time::MonotonicNowMs();
     bool powerStateChanged = false;
 
-    if (!hasLastAcState_ || lastAcOnline_ != context.acOnline) {
+    if (!hasLastAcState_ || lastAcOnline_ != context.acOnline ||
+        lastResumeSequence_ != context.powerResumeSequence) {
+        lastResumeSequence_ = context.powerResumeSequence;
+        ++batteryEpoch_;
+        cachedBatteryTick_ = 0;
+        batteryAssistStartTick_ = 0;
+        batteryAssistAlertActive_ = false;
+        lastFusionSequence_ = 0;
+        lastCalibrationSequence_ = 0;
+        transitionSizeW_ = 0.0f;
+        lastFusionInputW_ = 0.0f;
         hasLastAcState_ = true;
         lastAcOnline_ = context.acOnline;
         powerStateChanged = true;
@@ -759,33 +874,51 @@ void LaptopPowerFeature::Update(FeatureContext& context)
         cachedHasDischarge_ = false;
     }
 
+    ApplyCompletedBatteryPoll();
+    if (!cachedBatteryTick_ || now - cachedBatteryTick_ >
+        (std::max)(5000ULL, 3ULL * static_cast<unsigned long long>(samplingMs_))) {
+        cachedHasCharge_ = cachedHasDischarge_ = false;
+        cachedBatteryStatusAvailable_ = cachedBatteryIdle_ = false;
+    }
     if (lastSampleTick_ == 0 || now - lastSampleTick_ >= (unsigned long long)samplingMs_) {
         lastSampleTick_ = now;
         ScheduleBatteryPoll();
     }
 
-    if (!context.acOnline)
-        context.hasBatteryChargePower = false;
+    context.hasBatteryChargePower = context.acOnline && context.hasBatteryChargePower &&
+        ValidLaptopPower(context.batteryChargePowerW);
+    context.hasBatteryDischargePower = context.hasBatteryDischargePower &&
+        ValidLaptopPower(context.batteryDischargePowerW);
+    context.hasAcInputPower = context.acOnline && context.hasAcInputPower &&
+        ValidLaptopPower(context.acInputPowerW);
 
     if (cachedHasCharge_ && context.acOnline) {
+        context.hasBatteryDischargePower = false;
         context.batteryChargePowerW = cachedChargeW_;
         context.hasBatteryChargePower = true;
         SafeCatSource(context.powerSource, sizeof(context.powerSource), "Windows Battery");
     }
     if (cachedHasDischarge_) {
+        context.hasBatteryChargePower = false;
         context.batteryDischargePowerW = cachedDischargeW_;
         context.hasBatteryDischargePower = true;
         SafeCatSource(context.powerSource, sizeof(context.powerSource), "Windows Battery");
     }
 
+    if (context.hasBatteryChargePower && context.hasBatteryDischargePower) {
+        // Two conflicting directions cannot form a reliable power balance.
+        context.hasBatteryChargePower = context.hasBatteryDischargePower = false;
+        context.hasAcInputPower = false;
+    }
     if (context.cpuPackagePowerW > 0.0f || context.gpuPowerW > 0.0f)
         SafeCatSource(context.powerSource, sizeof(context.powerSource), "LHM components");
 
     const FusionEstimate fusion = BuildFusionEstimate(context);
     const bool useG815OutletCalibration =
         context.acOnline && context.isRogStrixG815LR && fusion.valid;
+    const float measuredGpu = fusion.measuredCpu && fusion.measuredGpu ? fusion.gpuW : 0.0f;
     const float fusionReferenceW = useG815OutletCalibration
-        ? ApplyG815OutletCalibration(fusion.totalW)
+        ? model::OutletWatts(fusion.totalW, measuredGpu)
         : fusion.totalW;
     hasComparisonFusionInternalPower_ =
         fusion.valid && ValidLaptopPower(fusion.totalW);
@@ -825,34 +958,29 @@ void LaptopPowerFeature::Update(FeatureContext& context)
                  context.automaticSystemPowerSource[0]
                      ? context.automaticSystemPowerSource
                      : "真实整机功耗传感器");
-    } else if (allowEstimatedSystemPower_ && context.acOnline && context.hasAcInputPower) {
-        float systemPower = context.acInputPowerW;
-        if (context.hasBatteryDischargePower)
-            systemPower += context.batteryDischargePowerW;
-        if (context.hasBatteryChargePower)
-            systemPower -= context.batteryChargePowerW;
-        if (ValidLaptopPower(systemPower)) {
-            rawSource = EstimateSource::AcInputDerived;
-            rawPowerW = systemPower;
-            rawEstimated = true;
-            rawConfidence = 94;
-            rawUncertaintyW = 3.0f +
-                (context.hasBatteryChargePower ? 1.0f : 0.0f) +
-                (context.hasBatteryDischargePower ? 1.0f : 0.0f);
-            snprintf(automaticSource, sizeof(automaticSource),
-                     "%s%s%s",
-                     context.acInputPowerSource[0]
-                         ? context.acInputPowerSource
-                         : "DC 输入",
-                     context.hasBatteryDischargePower ? " + 电池放电" : "",
-                     context.hasBatteryChargePower ? " - 电池充电" : "");
-            snprintf(estimateBreakdown, sizeof(estimateBreakdown),
-                     "DC 输入 %.1fW%s%s = %.1fW",
-                     context.acInputPowerW,
-                     context.hasBatteryDischargePower ? " + 电池辅助供电" : "",
-                     context.hasBatteryChargePower ? " - 电池充电" : "",
-                     systemPower);
-        }
+    } else if (allowEstimatedSystemPower_ && context.acOnline && context.hasAcInputPower &&
+               ValidLaptopPower(calibrationReferenceW)) {
+        const float systemPower = calibrationReferenceW;
+        rawSource = EstimateSource::AcInputDerived;
+        rawPowerW = systemPower;
+        rawEstimated = true;
+        rawConfidence = 94;
+        rawUncertaintyW = 3.0f +
+            (context.hasBatteryChargePower ? 1.0f : 0.0f) +
+            (context.hasBatteryDischargePower ? 1.0f : 0.0f);
+        snprintf(automaticSource, sizeof(automaticSource),
+                 "%s%s%s",
+                 context.acInputPowerSource[0]
+                     ? context.acInputPowerSource
+                     : "DC 输入",
+                 context.hasBatteryDischargePower ? " + 电池放电" : "",
+                 context.hasBatteryChargePower ? " - 电池充电" : "");
+        snprintf(estimateBreakdown, sizeof(estimateBreakdown),
+                 "DC 输入 %.1fW%s%s = %.1fW",
+                 context.acInputPowerW,
+                 context.hasBatteryDischargePower ? " + 电池辅助供电" : "",
+                 context.hasBatteryChargePower ? " - 电池充电" : "",
+                 systemPower);
     } else if (!context.acOnline && context.hasBatteryDischargePower) {
         rawSource = EstimateSource::BatteryDischarge;
         rawPowerW = context.batteryDischargePowerW;
@@ -869,10 +997,12 @@ void LaptopPowerFeature::Update(FeatureContext& context)
                                       (calibration.samples >= 3 ? 2 : 0));
         const int calibrationPenalty = (int)std::clamp(
             calibration.meanAbsErrorW * 0.6f, 0.0f, 18.0f);
-        const int confidence = std::clamp(
-            fusion.confidence +
-            (useG815OutletCalibration ? 6 : 0) +
-            calibrationBonus - calibrationPenalty, 0, 96);
+        const bool incomplete = !fusion.measuredCpu || !fusion.measuredGpu;
+        const bool charging = useG815OutletCalibration &&
+            (context.batteryCharging || context.hasBatteryChargePower || context.hasBatteryDischargePower);
+        const int confidence = std::clamp(fusion.confidence +
+            (useG815OutletCalibration && !incomplete ? 6 : 0) +
+            calibrationBonus - calibrationPenalty, 0, incomplete ? 55 : (charging ? 65 : 96));
         const float uncertainty = (std::max)(
             useG815OutletCalibration ? 6.0f : 5.0f,
             calibratedPower * (100.0f - confidence) * 0.0035f +
@@ -891,54 +1021,50 @@ void LaptopPowerFeature::Update(FeatureContext& context)
                          : context.isRogStrixG815LR
                          ? "枪神9 Plus G815LR 专用融合模型"
                          : "本机传感器融合估算");
+            char outlet[88] = {};
+            if (useG815OutletCalibration) {
+                snprintf(outlet, sizeof(outlet), "，插座校准 ×1.02255 + 24.38W，独显修正 %+.1fW",
+                         model::OutletCorrection(measuredGpu));
+            }
             snprintf(estimateBreakdown, sizeof(estimateBreakdown),
-                     "CPU/平台 %.0fW + 独显 %.0fW + 内存 %.1fW + 屏幕 %.1fW（亮度 %.0f%%）"
-                     " + 风扇 %.1fW + 双SSD %.1fW + 网络 %.1fW + 主板/灯效 %.1fW"
-                     " + 供电损耗 %.1fW%s + %s残差校准 %+.1fW（%d 个有效样本）",
+                     "CPU/平台 %.1fW，独显 %.1fW，内存 %.1fW，屏幕 %.1fW，风扇 %.1fW，"
+                     "存储 %.1fW，网络 %.1fW，主板 %.1fW，供电损耗 %.1fW%s，残差 %+.1fW（%d 样本）",
                      fusion.cpuSocW, fusion.gpuW, fusion.memoryW, fusion.screenW,
-                     context.hasDisplayBrightness ? context.displayBrightnessPercent : 50.0f,
                      fusion.fanW, fusion.storageW, fusion.networkW, fusion.boardW,
-                     fusion.conversionLossW,
-                      useG815OutletCalibration
-                          ? "；插座表校准 1.023× + 24.4W"
-                          : "",
-                     context.acOnline ? "插电" : "电池",
-                     calibration.offsetW, calibration.samples);
+                     fusion.conversionLossW, outlet, calibration.offsetW, calibration.samples);
         }
     }
 
     const bool sourceChanged = rawSource != lastRawSource_;
     const unsigned long long modelSamplingMs =
         comparisonRecording_ ? 250ULL : (unsigned long long)samplingMs_;
-    const bool sampleDue =
-        lastModelSampleTick_ == 0 ||
-        now - lastModelSampleTick_ >= modelSamplingMs ||
-        sourceChanged ||
-        powerStateChanged;
-    if (sampleDue)
+    const bool intervalDue = lastModelSampleTick_ == 0 ||
+        now - lastModelSampleTick_ >= modelSamplingMs;
+    const bool isFusion = rawSource == EstimateSource::Fusion;
+    const auto sequence = context.powerSensorSampleSequence;
+    const bool sampleDue = sourceChanged || powerStateChanged || (isFusion
+        ? model::ConsumeSnapshot(sequence, lastFusionSequence_, intervalDue,
+                                 useG815OutletCalibration, rawPowerW - smoothedPowerW_)
+        : intervalDue);
+    if (sampleDue) {
         lastModelSampleTick_ = now;
-
-    // DC/battery measurements cannot train an AC outlet calibration residual.
-    if (sampleDue && !useG815OutletCalibration && fusion.valid && ValidLaptopPower(calibrationReferenceW)) {
-        CalibrationState& calibration = CalibrationForPowerState(context.acOnline);
-        UpdateFusionCalibration(calibration, calibrationReferenceW, fusionReferenceW);
-        if (rawSource == EstimateSource::Fusion) {
-            rawPowerW = fusionReferenceW + calibration.offsetW;
-            const int calibrationBonus = calibration.samples >= 30 ? 8 :
-                                         (calibration.samples >= 10 ? 5 :
-                                          (calibration.samples >= 3 ? 2 : 0));
-            const int calibrationPenalty = (int)std::clamp(
-                calibration.meanAbsErrorW * 0.6f, 0.0f, 18.0f);
-            rawConfidence = std::clamp(
-                fusion.confidence +
-                (useG815OutletCalibration ? 6 : 0) +
-                calibrationBonus - calibrationPenalty, 0, 96);
-            rawUncertaintyW = (std::max)(
-                useG815OutletCalibration ? 6.0f : 5.0f,
-                rawPowerW * (100.0f - rawConfidence) * 0.0035f +
-                calibration.meanAbsErrorW * 0.5f +
-                (useG815OutletCalibration ? kG815OutletStableMaeW : 3.0f));
+        if (isFusion) {
+            lastFusionSequence_ = sequence;
+            transitionSizeW_ = sourceChanged || !lastFusionInputW_ ? 0.0f :
+                std::fabs(rawPowerW - lastFusionInputW_);
+            lastFusionInputW_ = rawPowerW;
         }
+    }
+
+    // The same sensor snapshot cannot teach us twice, even across display ticks.
+    // Never train the wall model with a DC/battery reference or an imputed rail.
+    if (sampleDue && !isFusion && !useG815OutletCalibration && fusion.valid &&
+        fusion.measuredCpu && (fusion.measuredGpu || !context.gpuPowerIsDiscrete) &&
+        (!sequence || sequence != lastCalibrationSequence_) &&
+        ValidLaptopPower(calibrationReferenceW)) {
+        UpdateFusionCalibration(CalibrationForPowerState(context.acOnline),
+                                calibrationReferenceW, fusionReferenceW);
+        lastCalibrationSequence_ = sequence;
     }
 
     hasComparisonRawPower_ =
@@ -963,6 +1089,17 @@ void LaptopPowerFeature::Update(FeatureContext& context)
         const float smoothed = SmoothEstimate(
             rawPowerW, rawSource, now, sampleDue, powerStateChanged,
             rawSource == EstimateSource::Fusion && useG815OutletCalibration);
+        if (isFusion) {
+            // A fast filter can track a step almost perfectly while the meter and
+            // components are still asynchronous. Include the step itself in risk.
+            const float step = (std::max)(0.0f, transitionSizeW_ - 10.0f);
+            const float age = context.hasPowerSensorSample
+                ? std::clamp((static_cast<float>(context.powerSensorSampleAgeMs) - 1500) / 3500, 0.0f, 1.0f)
+                : 0.0f;
+            rawConfidence = (std::max)(0, rawConfidence -
+                static_cast<int>((std::min)(25.0f, step * 0.45f) + 30.0f * age));
+            rawUncertaintyW += (std::min)(45.0f, step * 0.40f) + age * rawPowerW * 0.10f;
+        }
         const float transitionGapW = std::fabs(rawPowerW - smoothed);
         const int transitionPenalty = (int)std::clamp(
             transitionGapW / 5.0f, 0.0f, 15.0f);
@@ -1230,7 +1367,7 @@ void LaptopPowerFeature::RecordComparisonSample(
         return std::string(buffer);
     };
     const bool comparisonPowerFresh =
-        !context.systemPowerEstimated || context.hasPowerSensorSample;
+        context.hasPowerSensorSample && !FusionSensorsStale(context);
 
     std::ostringstream row;
     row
@@ -1239,11 +1376,9 @@ void LaptopPowerFeature::RecordComparisonSample(
         << (now - comparisonStartTick_) << ','
         << comparisonSampleCount_++ << ','
         << (context.acOnline ? 1 : 0) << ','
-        << valueOrBlank(context.hasEstimatedSystemPower &&
-                            comparisonPowerFresh,
+        << valueOrBlank(context.hasEstimatedSystemPower,
                         context.estimatedSystemPowerW) << ','
-        << valueOrBlank(hasComparisonRawPower_ &&
-                            comparisonPowerFresh,
+        << valueOrBlank(hasComparisonRawPower_,
                         comparisonRawPowerW_) << ','
         << valueOrBlank(hasComparisonFusionInternalPower_ &&
                             comparisonPowerFresh,
@@ -1255,8 +1390,7 @@ void LaptopPowerFeature::RecordComparisonSample(
         << (context.hasPowerSensorSample
                 ? std::to_string(context.powerSensorSampleAgeMs)
                 : std::string()) << ','
-        << (context.hasEstimatedSystemPower &&
-                comparisonPowerFresh ? 1 : 0) << ','
+        << (context.hasEstimatedSystemPower ? 1 : 0) << ','
         << (context.systemPowerEstimated ? 1 : 0) << ','
         << CsvText(context.automaticSystemPowerSource) << ','
         << context.systemPowerEstimateConfidence << ','
@@ -1413,13 +1547,10 @@ size_t LaptopPowerFeature::GetInlineOverlayMetrics(const FeatureContext& context
     return count;
 }
 
-bool LaptopPowerFeature::DrawSettings(FeatureContext& context)
+bool LaptopPowerFeature::DrawSettings(FeatureContext&)
 {
     bool changed = false;
-    const float known = KnownComponentsPower(context);
-    char input[32], automaticPower[32], discharge[32], charge[32], cpu[32], gpu[32], knownBuf[32];
-
-    SettingsUi::Subsection("悬浮窗显示", "选择要加入现有横向状态栏的功耗指标");
+    SettingsUi::Subsection("覆盖层指标", "选择横向监控条上的功耗数据");
     if (ImGui::BeginTable("##power_display_grid", 2, ImGuiTableFlags_SizingStretchSame)) {
         ImGui::TableNextColumn();
         changed |= SettingsUi::CheckboxRow("DC 实时输入", &showDcInputPower_);
@@ -1457,7 +1588,14 @@ bool LaptopPowerFeature::DrawSettings(FeatureContext& context)
         changed |= SettingsUi::SliderIntRow("持续时间", "##battery_assist_duration", &batteryAssistSeconds_, 1, 60, "%d 秒");
     ImGui::EndDisabled();
 
-    SettingsUi::Subsection("实时状态", "当前数据不受悬浮窗显示开关影响");
+    return changed;
+}
+
+void LaptopPowerFeature::DrawLiveReadings(FeatureContext& context)
+{
+    const float known = KnownComponentsPower(context);
+    char input[32], automaticPower[32], discharge[32], charge[32], cpu[32], gpu[32], knownBuf[32];
+
     SettingsUi::Status("供电模式：", context.acOnline ? "已接入电源" : "电池供电", true);
     char batteryState[64] = "N/A";
     if (context.hasBatteryPercent) {
@@ -1510,11 +1648,23 @@ bool LaptopPowerFeature::DrawSettings(FeatureContext& context)
                            : "未找到");
     if (context.systemPowerEstimateConfidence > 0) {
         ImGui::ProgressBar(context.systemPowerEstimateConfidence / 100.0f,
-                           ImVec2(-1.0f, 0.0f), "模型置信度");
-        SettingsUi::Muted("置信度 %d%% · 预计误差 ±%.0fW",
+                           ImVec2(-1.0f, 0.0f), "数据质量");
+        SettingsUi::Muted("数据质量 %d%% · 参考波动范围 ±%.0fW",
                           context.systemPowerEstimateConfidence,
                           context.systemPowerEstimateUncertaintyW);
     }
+    if (context.systemPowerEstimated && context.isRogStrixG815LR && context.acOnline &&
+        lastRawSource_ == EstimateSource::Fusion) {
+        SettingsUi::MutedWrapped("插座端估算，数据质量用于提示采样状态，不代表准确率。");
+        if (context.batteryCharging || context.hasBatteryChargePower || context.hasBatteryDischargePower)
+            SettingsUi::MutedWrapped("电池正在参与供电或充电，插座读数可能与估算相差较大。");
+        if (!context.hasDiscreteGpuPower && !(context.hasGpuPower && context.gpuPowerIsDiscrete))
+            SettingsUi::MutedWrapped("独显功耗缺失，估算可能偏低。");
+    }
+    if (FusionSensorsStale(context))
+        SettingsUi::MutedWrapped("组件功耗样本已过期，等待下一次有效采样。");
+    else if (context.hasPowerSensorSample)
+        SettingsUi::Muted("上次组件功耗采样距今 %.1f 秒", context.powerSensorSampleAgeMs / 1000.0);
     if (context.systemPowerEstimateBreakdown[0])
         ImGui::TextWrapped("估算构成：%s", context.systemPowerEstimateBreakdown);
     if (context.acOnline && context.hasBatteryDischargePower) {
@@ -1522,8 +1672,17 @@ bool LaptopPowerFeature::DrawSettings(FeatureContext& context)
                            "检测到插电状态下电池辅助供电");
     }
 
-    SettingsUi::Subsection("实测对比记录",
-                           "录制电力检测仪画面时，同步保存软件功耗时间轴");
+    SettingsUi::Subsection("传感器工具");
+    SettingsUi::HelpItem("AIDA64 连接说明", "AIDA64 需在“外部应用程序”中开启共享内存并重启 AIDA64。");
+    if (SettingsUi::OutlineButton("重新扫描功耗传感器", ImVec2(-1.0f, 0.0f)) &&
+        context.rescanPowerSensors) {
+        context.rescanPowerSensors();
+    }
+}
+
+void LaptopPowerFeature::DrawComparison(const FeatureContext& context)
+{
+    SettingsUi::MutedWrapped("录制电力表画面时，同步保存软件功耗时间轴。");
     if (!comparisonRecording_) {
         if (SettingsUi::PrimaryButton("开始实时记录", ImVec2(-1.0f, 0.0f)))
             StartComparisonRecording();
@@ -1558,12 +1717,4 @@ bool LaptopPowerFeature::DrawSettings(FeatureContext& context)
     SettingsUi::HelpItem("功耗对比记录说明",
         "建议手机开拍后先同时拍到设置页的记录编号和电力表，再只拍电力表；"
         "结束时停止记录。发送视频和对应 CSV 即可按 250ms 时间轴对齐。");
-
-    SettingsUi::Subsection("传感器工具");
-    SettingsUi::HelpItem("AIDA64 连接说明", "AIDA64 需在“外部应用程序”中开启共享内存并重启 AIDA64。");
-    if (SettingsUi::OutlineButton("重新扫描功耗传感器", ImVec2(-1.0f, 0.0f)) &&
-        context.rescanPowerSensors) {
-        context.rescanPowerSensors();
-    }
-    return changed;
 }

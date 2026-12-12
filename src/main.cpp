@@ -18,6 +18,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <dwmapi.h>
+#include "GlassBackdrop.h"
 #include <d3d11.h>
 #include <dxgi.h>
 #include <shellapi.h>
@@ -36,6 +37,7 @@
 #include <taskschd.h>
 #include <chrono>
 #include <cstdio>
+#include <share.h>
 #include <cstdarg>
 #include <cctype>
 #include <cstring>
@@ -77,8 +79,6 @@
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
 #include "../features/FeatureRegistry.h"
-#include "../features/BrimDeckLauncher.h"
-#include "../features/BrimDeckTelemetry.h"
 #include "../features/GameSessionReportFeature.h"
 #include "../features/LaptopPowerFeature.h"
 #include "../features/SettingsUi.h"
@@ -162,7 +162,11 @@ static const USHORT DXGKRNL_EVENT_PRESENT_INFO = 0x00B8;  // Present::Info (184)
 static const USHORT DXGKRNL_EVENT_FLIP_INFO    = 0x00A8;  // Flip::Info (168)
 static const USHORT DXGKRNL_EVENT_BLIT_INFO    = 0x00A6;  // Blit::Info (166)
 
+#if defined(FPSOVERLAY_UI_QA)
+static const char* ETW_SESSION_NAME = "FPSOverlay_UiQa_ETW";
+#else
 static const char* ETW_SESSION_NAME = "FPSOverlay_ETW";
+#endif
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Configuration
@@ -217,6 +221,10 @@ struct OverlayConfig {
     bool startWithWindows = false; // launch elevated through Task Scheduler at logon
     int  position = POS_TOP_LEFT; // POS_* constants
     int  opacity  = 85;       // 30..100 % overlay background (all layouts)
+    bool overlayGlass = true;
+    int overlayBlurStrength = 100;
+    int overlayTransparency = GlassBackdrop::LegacyTransparency(85);
+    bool settingsGlass = true;
     int  overlayColorScheme = SettingsUi::DefaultOverlayScheme;
     int  toggleKey = VK_INSERT;
     int  exitKey   = VK_END;
@@ -526,8 +534,9 @@ static void LogLine(const char* fmt, ...)
         }
     }
 
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, g_logPathWide.c_str(), L"ab") != 0 || !f)
+    // Readers may be following the log while a recovery snapshot is written.
+    FILE* f = _wfsopen(g_logPathWide.c_str(), L"ab", _SH_DENYWR);
+    if (!f)
         return;
 
     SYSTEMTIME st;
@@ -927,6 +936,11 @@ static void LoadConfig(OverlayConfig& cfg)
         cfg.position = pos;
     }
     cfg.opacity       = ReadIniInt("Layout", "opacity", 85);
+    cfg.overlayGlass = ReadIniInt("Layout", "overlayGlass", 1) != 0;
+    cfg.overlayBlurStrength = std::clamp(ReadIniInt("Layout", "overlayBlurStrength", 100), 0, 100);
+    cfg.overlayTransparency = std::clamp(ReadIniInt("Layout", "overlayTransparency",
+        GlassBackdrop::LegacyTransparency(cfg.opacity)), 0, 100);
+    cfg.settingsGlass = ReadIniInt("Layout", "settingsGlass", 1) != 0;
     cfg.overlayColorScheme = SettingsUi::NormalizeOverlayScheme(
         ReadIniInt("Layout", "overlayColorScheme", SettingsUi::DefaultOverlayScheme));
     cfg.customX       = ReadIniFloat("Layout", "customX", -1.0f);
@@ -1155,6 +1169,10 @@ static bool SaveConfig(const OverlayConfig& cfg)
     WriteIniInt("Layout", "position", cfg.position);
     WriteIniInt("Layout", "positionVer", 2);
     WriteIniInt("Layout", "opacity", cfg.opacity);
+    WriteIniInt("Layout", "overlayGlass", cfg.overlayGlass ? 1 : 0);
+    WriteIniInt("Layout", "overlayBlurStrength", cfg.overlayBlurStrength);
+    WriteIniInt("Layout", "overlayTransparency", cfg.overlayTransparency);
+    WriteIniInt("Layout", "settingsGlass", cfg.settingsGlass ? 1 : 0);
     WriteIniInt("Layout", "overlayColorScheme",
                 SettingsUi::NormalizeOverlayScheme(cfg.overlayColorScheme));
     WriteIniFloat("Layout", "customX", cfg.customX);
@@ -1384,7 +1402,9 @@ static LONGLONG PerfNowUs()
     }();
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
-    return (now.QuadPart * 1000000LL) / freq.QuadPart;
+    // Convert whole seconds first so long uptimes cannot overflow the product.
+    return (now.QuadPart / freq.QuadPart) * 1000000LL +
+           (now.QuadPart % freq.QuadPart) * 1000000LL / freq.QuadPart;
 }
 
 static double TraceMs(LONGLONG fromUs, LONGLONG toUs)
@@ -1582,10 +1602,22 @@ static std::string g_totalSystemPowerSourceName;
 static std::string g_acInputPowerSourceName;
 static bool g_aidaPowerActive = false;
 static float g_windowsRaplPackagePower = 0.0f;
+static ULONGLONG g_raplTick = 0;
+static bool g_cpuUsesRapl = false;
+// Main-thread metadata must describe the snapshot actually applied, never one
+// waiting in the worker mailbox. The sequence spans rescans and recording runs.
+static ULONGLONG g_appliedPowerSequence = 0;
+static ULONGLONG g_appliedPowerTick = 0;
+static ULONGLONG g_appliedPowerGeneration = 0;
+static ULONGLONG g_appliedFullTick = 0;
+static ULONGLONG g_appliedFullGeneration = 0;
+static bool g_appliedComparison = false;
+static ULONGLONG g_externalPowerPollTick = 0;
 static PDH_HQUERY g_powerCounterQuery = nullptr;
 static PDH_HCOUNTER g_windowsSystemPowerCounter = nullptr;
 static PDH_HCOUNTER g_windowsRaplPackageCounter = nullptr;
 static bool g_powerCountersReady = false;
+static bool g_raplBaselineReady = false;
 static bool g_loggedWindowsSystemPower = false;
 static bool g_loggedWindowsRaplPower = false;
 static float g_cpuFanRpm = 0.0f;           // CPU fan speed in RPM
@@ -1757,8 +1789,7 @@ static void InitWindowsPowerCounters()
         return;
     }
 
-    // Rate counters need a baseline sample before they return a formatted value.
-    PdhCollectQueryData(g_powerCounterQuery);
+    // The first scheduled poll establishes the baseline for the RAPL rate.
 }
 
 static bool ReadPdhPowerCounter(PDH_HCOUNTER counter, float divisor, float* wattsOut)
@@ -1781,8 +1812,19 @@ static bool ReadPdhPowerCounter(PDH_HCOUNTER counter, float divisor, float* watt
 static void PollWindowsPowerCounters()
 {
     InitWindowsPowerCounters();
-    if (!g_powerCounterQuery || PdhCollectQueryData(g_powerCounterQuery) != ERROR_SUCCESS)
+    // A disappearing PDH meter must not hold priority indefinitely.
+    if (g_totalSystemPowerSourceName == "Windows Power Meter") {
+        g_totalSystemPower = 0.0f;
+        g_totalSystemPowerSourceName.clear();
+    }
+    if (g_cpuUsesRapl)
+        g_cpuPower = 0.0f;
+    g_windowsRaplPackagePower = 0.0f;
+    g_raplTick = 0;
+    if (!g_powerCounterQuery || PdhCollectQueryData(g_powerCounterQuery) != ERROR_SUCCESS) {
+        g_raplBaselineReady = false;
         return;
+    }
 
     float watts = 0.0f;
     // Windows Power Meter reports watts. On this G815LR the counter is
@@ -1797,11 +1839,23 @@ static void PollWindowsPowerCounters()
         }
     }
 
+    // Back-to-back baseline and rate reads can yield spurious startup spikes.
+    // Wait a full polling interval without delaying the direct system meter.
+    if (!g_raplBaselineReady) {
+        g_raplBaselineReady = true;
+        return;
+    }
     // Energy Meter's RAPL Power counter is exposed in milliwatts.
     if (ReadPdhPowerCounter(g_windowsRaplPackageCounter, 1000.0f, &watts)) {
         g_windowsRaplPackagePower = watts;
-        if (!ValidLaptopPowerValue(g_cpuPower))
+        g_raplTick = GetTickCount64();
+        if (!ValidLaptopPowerValue(g_cpuPower)) {
             g_cpuPower = watts;
+            g_cpuUsesRapl = true;
+            if (!g_appliedPowerTick) {
+                ++g_appliedPowerSequence;
+            }
+        }
         if (!g_loggedWindowsRaplPower) {
             LogLine("Windows Energy Meter RAPL active: %.1f W", watts);
             g_loggedWindowsRaplPower = true;
@@ -1811,6 +1865,7 @@ static void PollWindowsPowerCounters()
 
 static void ShutdownWindowsPowerCounters()
 {
+    g_raplBaselineReady = false;
     if (g_powerCounterQuery)
         PdhCloseQuery(g_powerCounterQuery);
     g_powerCounterQuery = nullptr;
@@ -2699,7 +2754,7 @@ static bool SetAutoLaunchTaskEnabled(bool enabled)
     return success;
 }
 
-static void ReconcileAutoLaunchTask()
+[[maybe_unused]] static void ReconcileAutoLaunchTask()
 {
     bool success = true;
     if (g_Config.startWithWindows) {
@@ -3112,7 +3167,8 @@ static bool IsIgnoredForegroundProcess(const char* exeName)
 static bool IsKnownDesktopProcess(const char* exeName)
 {
     if (!exeName || !exeName[0]) return false;
-    if (IsUserExcludedGameProcess(exeName))
+    if (IsUserExcludedGameProcess(exeName) ||
+        VideoFullscreenDetector::IsMediaApplication(exeName))
         return true;
     const std::string loweredExe = LowerAscii(exeName);
     if (loweredExe.rfind("overlay_uiqa_v", 0) == 0 ||
@@ -3479,13 +3535,40 @@ static bool IsBorderlessFullscreenWindow(HWND foreground)
            windowRect.bottom >= info.rcMonitor.bottom - tolerancePx;
 }
 
+// A maximized frame may cover the work area, but video must occupy the
+// actual monitor, without a caption or taskbar-sized gap.
+static bool ClientCoversMonitor(const RECT& client, const RECT& screen)
+{
+    constexpr int tolerance = 4;
+    return std::abs(client.left - screen.left) <= tolerance &&
+           std::abs(client.top - screen.top) <= tolerance &&
+           std::abs(client.right - screen.right) <= tolerance &&
+           std::abs(client.bottom - screen.bottom) <= tolerance;
+}
+
+static bool IsFullscreenMediaWindow(HWND window)
+{
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    RECT client{};
+    POINT origin{};
+    if (!GetMonitorInfo(MonitorFromWindow(window, MONITOR_DEFAULTTONULL), &monitor) ||
+        !GetClientRect(window, &client) || !ClientToScreen(window, &origin))
+        return false;
+    OffsetRect(&client, origin.x, origin.y);
+    if (!ClientCoversMonitor(client, monitor.rcMonitor))
+        return false;
+    // Auto-hidden taskbars can make a normal maximized browser look fullscreen.
+    const LONG_PTR style = GetWindowLongPtr(window, GWL_STYLE);
+    return !IsZoomed(window) || (style & WS_CAPTION) != WS_CAPTION;
+}
+
 struct ForegroundSnapshot {
     HWND window = nullptr;
     DWORD pid = 0;
     char exeName[320] = {};
     char imagePath[1024] = {};
-    char windowTitle[512] = {};
-    char windowClass[256] = {};
+    bool fullscreenClient = false;
     bool hasIdentity = false;
     bool likelyGameWindow = false;
     bool knownDesktop = false;
@@ -3535,15 +3618,12 @@ static ForegroundSnapshot CaptureForegroundSnapshot()
         IsKnownDesktopProcess(snapshot.exeName);
     snapshot.strongGame = snapshot.hasIdentity &&
         HasStrongGameIdentity(snapshot.exeName, snapshot.imagePath);
-    GetWindowTextA(snapshot.window, snapshot.windowTitle,
-                   static_cast<int>(sizeof(snapshot.windowTitle)));
-    GetClassNameA(snapshot.window, snapshot.windowClass,
-                  static_cast<int>(sizeof(snapshot.windowClass)));
     snapshot.fullscreen = IsWindowMaximizedOrFullscreen(snapshot.window);
     snapshot.borderlessFullscreen = IsBorderlessFullscreenWindow(snapshot.window);
-    snapshot.videoFullscreen = g_videoFullscreenDetector.IsVideoFullscreen(
-        snapshot.window, snapshot.pid, snapshot.exeName, snapshot.windowTitle,
-        snapshot.windowClass, snapshot.fullscreen);
+    snapshot.fullscreenClient = snapshot.fullscreen &&
+        g_Config.desktopOnlyMode && g_Config.videoFullscreenDetectionEnabled &&
+        VideoFullscreenDetector::IsMediaApplication(snapshot.exeName) &&
+        IsFullscreenMediaWindow(snapshot.window);
     return snapshot;
 }
 
@@ -3559,9 +3639,11 @@ static void UpdateDesktopVisibilityDecision(
         g_Config.videoFullscreenDetectionEnabled);
 
     static bool s_videoModeLogged = false;
+    static bool s_lastAutoHide = false;
     static bool s_lastVideoMode = false;
-    if (!s_videoModeLogged ||
+    if (!s_videoModeLogged || s_lastAutoHide != g_Config.desktopOnlyMode ||
         s_lastVideoMode != g_Config.videoFullscreenDetectionEnabled) {
+        s_lastAutoHide = g_Config.desktopOnlyMode;
         s_videoModeLogged = true;
         s_lastVideoMode = g_Config.videoFullscreenDetectionEnabled;
         LogLine("Video fullscreen detector config: enabled=%d desktopOnly=%d",
@@ -3632,7 +3714,10 @@ static void UpdateDesktopVisibilityDecision(
                  "%s", "desktop or windowed foreground");
         return;
     }
-    if (g_ForegroundGameConfirmed) {
+    // A game left rendering behind a foreground player must not override
+    // that player's visibility policy. Keep game reporting independent.
+    if (g_ForegroundGameConfirmed &&
+        (!g_Config.videoFullscreenDetectionEnabled || !foreground.fullscreenClient)) {
         g_FullscreenAutoHidden = false;
         g_DesktopVisibilityState = DESKTOP_VISIBILITY_GAME;
         snprintf(g_DesktopVisibilityReason, sizeof(g_DesktopVisibilityReason),
@@ -3647,14 +3732,15 @@ static void UpdateDesktopVisibilityDecision(
             g_FullscreenAutoHidden = true;
             g_DesktopVisibilityState = DESKTOP_VISIBILITY_VIDEO_HIDDEN;
             snprintf(g_DesktopVisibilityReason, sizeof(g_DesktopVisibilityReason),
-                     "%s", "video fullscreen detected");
+                     "%s", g_videoFullscreenDetector.Reason());
         } else {
             // In distinction mode, an ordinary application filling the monitor
             // is deliberately kept visible. Unknown media states fail open.
             g_FullscreenAutoHidden = false;
             g_DesktopVisibilityState = DESKTOP_VISIBILITY_DESKTOP;
             snprintf(g_DesktopVisibilityReason, sizeof(g_DesktopVisibilityReason),
-                     "%s", "ordinary fullscreen application kept visible");
+                     "%s", foreground.fullscreenClient
+                         ? g_videoFullscreenDetector.Reason() : "not a fullscreen player");
         }
         return;
     }
@@ -6865,7 +6951,7 @@ static void ApplyAsyncLHWMStatsSnapshot()
         std::lock_guard<std::mutex> lock(g_asyncLhwmStatsMutex);
         snap = g_asyncLhwmStatsSnapshot;
     }
-    appliedSequence = sequence;
+    appliedSequence = g_asyncLhwmStatsSequence.load(std::memory_order_acquire);
     if (!snap.valid || !IsCurrentLhwmSample(snap.generation))
         return;
 
@@ -6903,7 +6989,15 @@ static void ApplyAsyncLHWMStatsSnapshot()
     g_gpuUsage = snap.gpuUsage;
     g_vramUsed = snap.vramUsed;
     g_vramTotal = snap.vramTotal;
-    g_cpuPower = snap.cpuPower;
+    g_appliedFullTick = g_asyncLhwmStatsSampleTick.load(std::memory_order_acquire);
+    g_appliedFullGeneration = snap.generation;
+    g_appliedPowerTick = g_appliedFullTick;
+    g_appliedPowerGeneration = snap.generation;
+    g_appliedComparison = false;
+    ++g_appliedPowerSequence;
+    g_cpuUsesRapl = !ValidLaptopPowerValue(snap.cpuPower) && g_raplTick != 0 &&
+        GetTickCount64() - g_raplTick <= 5000 && ValidLaptopPowerValue(g_windowsRaplPackagePower);
+    g_cpuPower = g_cpuUsesRapl ? g_windowsRaplPackagePower : snap.cpuPower;
     g_cpuMemoryPower = snap.cpuMemoryPower;
     g_cpuPlatformPower = snap.cpuPlatformPower;
     g_gpuPower = snap.gpuPower;
@@ -7056,9 +7150,17 @@ static void ApplyComparisonPowerPollSnapshot()
     std::unique_lock<std::mutex> callLock(g_lhwmCallMutex, std::try_to_lock);
     if (!callLock.owns_lock())
         return;
-    appliedSequence = sequence;
+    appliedSequence = g_comparisonPowerSampleSequence.load(std::memory_order_acquire);
     if (!IsCurrentLhwmSample(g_comparisonPowerSampleGeneration))
         return;
+    const ULONGLONG tick = g_comparisonPowerSampleTick.load(std::memory_order_acquire);
+    if (tick && tick < g_appliedFullTick)
+        return;
+    g_appliedPowerTick = tick;
+    g_appliedPowerGeneration = g_comparisonPowerSampleGeneration;
+    g_appliedComparison = true;
+    ++g_appliedPowerSequence;
+    g_cpuUsesRapl = false;
     g_cpuPower = g_comparisonCpuPower.load(std::memory_order_relaxed);
     g_cpuMemoryPower =
         g_comparisonCpuMemoryPower.load(std::memory_order_relaxed);
@@ -7427,6 +7529,7 @@ static bool ExportDiagnosticsPackage(std::wstring& outDirectory)
     out << "Video fullscreen active: "
         << (g_DesktopVisibilityState == DESKTOP_VISIBILITY_VIDEO_HIDDEN ? "yes" : "no")
         << "\n";
+    out << "Video playback signal: " << g_videoFullscreenDetector.Reason() << "\n";
     out << "Audio session snapshot: "
         << (g_videoFullscreenDetector.HasAudioSessionSnapshot() ? "yes" : "no")
         << "\n";
@@ -7821,24 +7924,23 @@ static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float
     ctx.gpuPowerIsDiscrete = s_cachedGpuPowerIsDiscrete;
     ctx.diskCount = s_cachedDiskCount;
     snprintf(ctx.gpuName, sizeof(ctx.gpuName), "%s", s_cachedGpuName);
-    ctx.powerSensorSampleSequence =
-        g_comparisonPowerSampleSequence.load(std::memory_order_acquire);
-    const unsigned long long powerSampleTick =
-        g_comparisonPowerSampleTick.load(std::memory_order_acquire);
-    ctx.hasPowerSensorSample = powerSampleTick > 0;
-    ctx.powerSensorSampleAgeMs = powerSampleTick > 0
-        ? GetTickCount64() - powerSampleTick
-        : 0;
-    const unsigned long long hardwareSampleTick =
-        g_asyncLhwmStatsSampleTick.load(std::memory_order_acquire);
-    ctx.hasHardwareSensorSample = hardwareSampleTick > 0;
-    ctx.hardwareSensorSampleAgeMs = hardwareSampleTick > 0
-        ? GetTickCount64() - hardwareSampleTick
-        : 0;
-    const unsigned long long staleAfterMs =
-        (std::max)(5000ULL, static_cast<unsigned long long>(g_Config.refreshMs) * 3ULL);
-    ctx.hardwareSensorDataStale =
-        ctx.hasHardwareSensorSample && ctx.hardwareSensorSampleAgeMs > staleAfterMs;
+    const ULONGLONG staleAfterMs = (std::max)(5000ULL, static_cast<ULONGLONG>(g_Config.refreshMs) * 3ULL);
+    const auto ageMs = [contextNow](ULONGLONG tick) {
+        return tick && contextNow >= tick ? contextNow - tick : 0ULL;
+    };
+    ctx.powerSensorSampleSequence = g_appliedPowerSequence;
+    ctx.hasPowerSensorSample = g_appliedPowerTick != 0 || (g_cpuUsesRapl && g_raplTick != 0);
+    ctx.powerSensorSampleAgeMs = ageMs(g_appliedPowerTick ? g_appliedPowerTick : g_raplTick);
+    ctx.powerSampleFromComparison = g_appliedComparison;
+    ctx.hasHardwareSensorSample = g_appliedFullTick != 0;
+    ctx.hardwareSensorSampleAgeMs = ageMs(g_appliedFullTick);
+    ctx.hardwareSensorDataStale = ctx.hasHardwareSensorSample &&
+        (ctx.hardwareSensorSampleAgeMs > staleAfterMs || !IsCurrentLhwmSample(g_appliedFullGeneration));
+    ctx.powerSampleInvalidated = g_appliedPowerTick && !IsCurrentLhwmSample(g_appliedPowerGeneration);
+    if (!g_appliedPowerTick && ctx.powerSensorSampleAgeMs > staleAfterMs)
+        ctx.powerSampleInvalidated = true;
+    const bool externalFresh = g_externalPowerPollTick && ageMs(g_externalPowerPollTick) <= staleAfterMs;
+    const bool fullFresh = ctx.hasHardwareSensorSample && !ctx.hardwareSensorDataStale;
 
     ctx.vramUsedGb = g_vramUsed;
     ctx.vramTotalGb = g_vramTotal;
@@ -7911,7 +8013,8 @@ static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float
     ctx.hasDisplayBrightness =
         QueryDisplayBrightnessPercent(ctx.acOnline, &ctx.displayBrightnessPercent);
 
-    if (ValidLaptopPowerValue(g_acInputPower)) {
+    if (ValidLaptopPowerValue(g_acInputPower) &&
+        (g_acInputPowerSourceName.rfind("AIDA64", 0) == 0 ? externalFresh : fullFresh)) {
         ctx.acInputPowerW = g_acInputPower;
         ctx.hasAcInputPower = true;
         snprintf(ctx.acInputPowerSource, sizeof(ctx.acInputPowerSource), "%s",
@@ -7921,23 +8024,24 @@ static void UpdateFeatureContext(float fps, float cpuUsage, float ramUsed, float
         snprintf(ctx.powerSource, sizeof(ctx.powerSource), "%s",
                  g_acInputPowerSourceName.empty() ? "输入功耗" : g_acInputPowerSourceName.c_str());
     }
-    if (ValidLaptopPowerValue(g_batteryChargePower)) {
+    if ((fullFresh || (externalFresh && g_aidaPowerActive)) && ValidLaptopPowerValue(g_batteryChargePower)) {
         ctx.batteryChargePowerW = g_batteryChargePower;
         ctx.hasBatteryChargePower = true;
         if (ctx.powerSource[0] == '\0') snprintf(ctx.powerSource, sizeof(ctx.powerSource), "%s", "LHM");
     }
-    if (ValidLaptopPowerValue(g_batteryDischargePower)) {
+    if ((fullFresh || (externalFresh && g_aidaPowerActive)) && ValidLaptopPowerValue(g_batteryDischargePower)) {
         ctx.batteryDischargePowerW = g_batteryDischargePower;
         ctx.hasBatteryDischargePower = true;
         if (ctx.powerSource[0] == '\0') snprintf(ctx.powerSource, sizeof(ctx.powerSource), "%s", "LHM");
     }
-    if (ValidLaptopPowerValue(g_totalSystemPower)) {
+    const bool externalMeter = g_totalSystemPowerSourceName.rfind("AIDA64", 0) == 0 ||
+        g_totalSystemPowerSourceName == "Windows Power Meter";
+    if (ValidLaptopPowerValue(g_totalSystemPower) && (externalMeter ? externalFresh : fullFresh)) {
         ctx.estimatedSystemPowerW = g_totalSystemPower;
         ctx.hasEstimatedSystemPower = true;
         snprintf(ctx.powerSource, sizeof(ctx.powerSource), "%s",
                  g_totalSystemPowerSourceName.rfind("AIDA64", 0) == 0
-                     ? "AIDA64"
-                     : "LibreHardwareMonitor");
+                     ? "AIDA64" : (externalMeter ? "Windows Power Meter" : "LibreHardwareMonitor"));
         snprintf(ctx.automaticSystemPowerSource, sizeof(ctx.automaticSystemPowerSource),
                  "%s", g_totalSystemPowerSourceName.c_str());
     }
@@ -8659,6 +8763,8 @@ static void ApplyConfigWindowChrome(HWND hwnd)
     DwmSetWindowAttribute(hwnd, kImmersiveDarkModeAttribute,
                           &darkMode, sizeof(darkMode));
 
+    const COLORREF caption = RGB(35, 35, 38);
+    DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
     const DWORD roundedCorner = 2; // DWMWCP_ROUND
     constexpr DWORD kCornerPreferenceAttribute = 33;
     DwmSetWindowAttribute(hwnd, kCornerPreferenceAttribute,
@@ -8891,6 +8997,7 @@ static bool IsD3DDeviceLoss(HRESULT hr)
 
 static void RequestD3DRecovery(HRESULT hr, const char* reason)
 {
+    GlassBackdrop::HidePanel();
     g_LastD3DError = hr;
     if (!g_D3DRecoveryPending) {
         LogLine("DirectX recovery requested: hr=0x%08lX reason=%s",
@@ -9020,6 +9127,7 @@ static bool SyncOverlayWindowVisibility(HWND window, bool shouldShow)
 {
     const bool visible = IsWindowVisible(window) != FALSE;
     if (!shouldShow) {
+        GlassBackdrop::HidePanel();
         if (visible)
             ShowWindow(window, SW_HIDE);
         return false;
@@ -9279,7 +9387,9 @@ static void UpdateOverlayHostWindow(bool gameMonitor, HWND foreground,
     static ULONGLONG s_lastGameWindowSearchTick = 0;
 
     const ULONGLONG now = GetTickCount64();
-    if (!force && now - s_lastPlacementTick < (gameMonitor ? 16ULL : 1500ULL))
+    if (!force && gameMonitor == s_lastGameMonitor &&
+        (!gameMonitor || targetPid == s_lastTargetPid) &&
+        now - s_lastPlacementTick < (gameMonitor ? 16ULL : 1500ULL))
         return;
     s_lastPlacementTick = now;
 
@@ -9582,6 +9692,31 @@ void SwitchToConfig()
 // ═══════════════════════════════════════════════════════════════════════════
 // Rendering helpers
 // ═══════════════════════════════════════════════════════════════════════════
+// Only pace drawing. Input, recovery, sensor sampling and reporting run independently.
+struct OverlayDrawSchedule {
+    LONGLONG nextUs = 0;
+    LONGLONG intervalUs = 0;
+
+    static constexpr LONGLONG desktopUs = 100000;
+    static constexpr LONGLONG gameUs = 33333;
+    static constexpr LONGLONG occludedUs = 200000;
+    static constexpr LONGLONG interactiveUs = 0;
+
+    void Reset() { nextUs = intervalUs = 0; }
+
+    bool Due(LONGLONG nowUs, LONGLONG period, bool force = false)
+    {
+        if (force || period != intervalUs)
+            nextUs = nowUs;
+        intervalUs = period;
+        if (nowUs < nextUs)
+            return false;
+        // Preserve cadence across small scheduling delays, discard missed frames after stalls.
+        nextUs = nowUs - nextUs >= period ? nowUs + period : nextUs + period;
+        return true;
+    }
+};
+
 static void Present(float r, float g, float b, float a)
 {
     if (g_D3DRecoveryPending || !g_pd3dDeviceContext ||
@@ -9833,7 +9968,7 @@ static bool DrawWindowsStartupToggle()
     bool changed = false;
     bool requested = g_Config.startWithWindows;
     ImGui::BeginDisabled(!g_isAdmin);
-    if (SettingsUi::CheckboxRow("随 Windows 登录自动启动", &requested)) {
+    if (SettingsUi::CheckboxRow("登录 Windows 后启动", &requested)) {
         const bool applied = SetAutoLaunchTaskEnabled(requested);
         const bool actual = IsAutoLaunchTaskEnabled();
         if (applied && actual == requested) {
@@ -9855,15 +9990,26 @@ static bool DrawWindowsStartupToggle()
     }
     ImGui::EndDisabled();
 
-    SettingsUi::Status("开机自启动：",
-                       g_autoLaunchTaskReady ? "已启用" : "已关闭",
-                       g_autoLaunchTaskReady);
-    SettingsUi::Muted("%s", g_isAdmin ? g_autoLaunchStatus : "需要管理员权限才能修改");
+    SettingsUi::MutedWrapped("%s", g_isAdmin ? g_autoLaunchStatus : "需要管理员权限才能修改");
     return changed;
+}
+
+static bool IsTrayActivation(LPARAM event)
+{
+    const UINT code = LOWORD(event);
+    return code == WM_LBUTTONUP || code == NIN_SELECT || code == NIN_KEYSELECT;
 }
 
 static void QueueShowSettings()
 {
+    if (g_Pending == CMD_EXIT || g_Pending == CMD_SHOW_SETTINGS)
+        return;
+    if (g_Mode == MODE_CONFIG) {
+        ShowWindow(g_hwnd, IsIconic(g_hwnd) ? SW_RESTORE : SW_SHOW);
+        SetForegroundWindow(g_hwnd);
+        g_SettingsTrace.active = false;
+        return;
+    }
     g_SettingsRequestTick = GetTickCount64();
     if (!g_SettingsTrace.active)
         StartSettingsTrace("command");
@@ -9935,69 +10081,96 @@ static void CycleOverlayLayout()
             previous, g_Config.layoutStyle, g_Config.layoutSwitchKey);
 }
 
-enum SettingsPageId {
-    SETTINGS_HOME = 0,
-    SETTINGS_MONITOR,
-    SETTINGS_OVERLAY,
-    SETTINGS_DESKTOP,
-    SETTINGS_CONTROL,
-    SETTINGS_HARDWARE,
-    SETTINGS_FEATURES,
-    SETTINGS_GAME_REPORT,
-};
-
-static int g_settingsPage = SETTINGS_HOME;
+static SettingsPageId g_settingsPage = SETTINGS_HOME;
+static int g_settingsSection = 0;
 static char g_settingsSearch[128] = {};
-static_assert(SETTINGS_GAME_REPORT + 1 == static_cast<int>(SettingsExperience::Pages.size()));
 
-static const char* SettingsPageTitle(int page)
+static void OpenSettingsPage(SettingsPageId page, int section = 0)
 {
+    g_listeningFor = 0;
+    g_settingsPage = page;
+    g_settingsSection = section;
+    g_settingsSearch[0] = '\0';
+}
+
+// Original vector glyphs on a 24-unit grid, shared across DPI levels.
+static void DrawSettingsIcon(ImDrawList* dl, ImVec2 pos, float size, int page, bool brand = false)
+{
+    const float u = size / 24.0f;
+    const auto pt = [&](float x, float y) { return ImVec2(pos.x + x*u, pos.y + y*u); };
+    constexpr ImU32 white = IM_COL32_WHITE;
+    const auto line = [&](float x, float y, float a, float b) {
+        dl->AddLine(pt(x,y), pt(a,b), white, 1.65f*u);
+    };
+    const auto box = [&](float x, float y, float a, float b) {
+        dl->AddRect(pt(x,y), pt(a,b), white, 1.4f*u, 0, 1.45f*u);
+    };
+    constexpr ImU32 fills[] = {
+        IM_COL32(12,129,244,255), IM_COL32(39,167,110,255),
+        IM_COL32(128,92,218,255), IM_COL32(25,148,202,255),
+        IM_COL32(44,139,219,255), IM_COL32(232,72,89,255),
+        IM_COL32(21,157,133,255), IM_COL32(88,98,219,255),
+        IM_COL32(113,120,136,255), IM_COL32(224,123,33,255)
+    };
+    static_assert(ARRAYSIZE(fills) == SettingsExperience::Pages.size());
+    dl->AddRectFilled(pos, pt(24,24), brand ? IM_COL32(10,132,255,255) : fills[page], 6*u);
     switch (page) {
-    case SETTINGS_MONITOR:  return "监控项目";
-    case SETTINGS_OVERLAY:  return "游戏内监控";
-    case SETTINGS_DESKTOP:  return "桌面显示";
-    case SETTINGS_CONTROL:  return "控制与启动";
-    case SETTINGS_HARDWARE: return "硬件信息";
-    case SETTINGS_FEATURES: return "提醒与功耗";
-    case SETTINGS_GAME_REPORT: return "游戏报告";
-    default:                return "控制中心";
+    case SETTINGS_HOME:
+        for (int i = 0; i < 4; ++i) {
+            const float x = (i % 2 != 0) ? 13.0f : 5.0f, y = i < 2 ? 5.0f : 13.0f;
+            dl->AddRectFilled(pt(x,y), pt(x+6,y+6), white, 1.6f*u);
+        }
+        break;
+    case SETTINGS_MONITOR:
+        {
+            const ImVec2 pulse[] = {pt(4,13), pt(8,13), pt(11,6), pt(14,18), pt(16,11), pt(20,11)};
+            dl->AddPolyline(pulse, ARRAYSIZE(pulse), white, 0, 1.6f*u);
+        }
+        break;
+    case SETTINGS_OVERLAY:
+        box(4,5,20,19); line(4,10,20,10); line(10,10,10,19);
+        break;
+    case SETTINGS_GAME:
+        box(4,6,20,18); line(7,12,11,12); line(9,10,9,14);
+        dl->AddCircleFilled(pt(15,13), u, white);
+        dl->AddCircleFilled(pt(17,10.5f), u, white);
+        break;
+    case SETTINGS_DESKTOP:
+        box(4,5,20,16); line(12,16,12,19); line(8,19,16,19);
+        break;
+    case SETTINGS_CONTROL:
+        line(5,8,19,8); line(5,16,19,16);
+        dl->AddCircleFilled(pt(9,8), 2.6f*u, white);
+        dl->AddCircleFilled(pt(15,16), 2.6f*u, white);
+        break;
+    case SETTINGS_HARDWARE:
+        box(6,6,18,18); box(10,10,14,14);
+        for (float i : {8.0f,12.0f,16.0f}) {
+            line(i,4,i,6); line(i,18,i,20); line(4,i,6,i); line(18,i,20,i);
+        }
+        break;
+    case SETTINGS_ALERTS:
+        dl->AddCircleFilled(pt(12,10), 5.3f*u, white);
+        dl->AddQuadFilled(pt(6.7f,10),pt(17.3f,10),pt(19,16),pt(5,16),white);
+        line(5,16,19,16); line(11,19,13,19);
+        break;
+    case SETTINGS_POWER:
+        dl->AddQuadFilled(pt(13,3), pt(5,14), pt(12,14), pt(14,3), white);
+        dl->AddTriangleFilled(pt(12,10), pt(19,10), pt(10,21), white);
+        break;
+    case SETTINGS_GAME_REPORT:
+        for (float x : {5.0f,10.5f,16.0f})
+            dl->AddRectFilled(pt(x, x < 10 ? 13.0f : (x < 15 ? 5.0f : 9.0f)),
+                              pt(x+3.5f,19), white, u);
+        break;
     }
 }
 
-static const char* SettingsPageDescription(int page)
-{
-    switch (page) {
-    case SETTINGS_MONITOR:  return "管理 FPS、CPU、GPU、内存、存储和网络指标";
-    case SETTINGS_OVERLAY:  return "调整覆盖层布局、位置、缩放、透明度和刷新频率";
-    case SETTINGS_DESKTOP:  return "管理桌面、普通应用和视频全屏时的监测显示";
-    case SETTINGS_CONTROL:  return "配置快捷键、Windows 自启动和程序启动行为";
-    case SETTINGS_HARDWARE: return "查看传感器状态、选择 GPU 并导出诊断信息";
-    case SETTINGS_FEATURES: return "配置温度、低帧率、自动显示和整机功耗功能";
-    case SETTINGS_GAME_REPORT: return "浏览本地游戏记录、统计摘要和完整性能曲线";
-    default:                return "实时状态、常用开关和硬件概览";
-    }
-}
-
-static const char* SettingsPageCode(int page)
-{
-    switch (page) {
-    case SETTINGS_MONITOR:  return "02";
-    case SETTINGS_OVERLAY:  return "03";
-    case SETTINGS_DESKTOP:  return "04";
-    case SETTINGS_CONTROL:  return "05";
-    case SETTINGS_HARDWARE: return "06";
-    case SETTINGS_FEATURES: return "07";
-    case SETTINGS_GAME_REPORT: return "08";
-    default:                return "01";
-    }
-}
-
-static bool DrawSettingsNavItem(const char* label, const char* hint, int page)
+static bool DrawSettingsNavItem(const char* label, const char* hint, int page, float height)
 {
     ImGui::PushID(page);
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const float width = ImGui::GetContentRegionAvail().x;
-    const float height = 40.0f * g_dpiScale;
     const bool pressed = ImGui::InvisibleButton("##nav", ImVec2(width, height),
                                                 ImGuiButtonFlags_EnableNav);
     const bool hovered = ImGui::IsItemHovered();
@@ -10005,55 +10178,25 @@ static bool DrawSettingsNavItem(const char* label, const char* hint, int page)
     const bool selected = g_settingsPage == page;
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    if (selected || hovered) {
-        dl->AddRectFilled(
-            pos, ImVec2(pos.x + width, pos.y + height),
-            selected ? IM_COL32(31, 45, 57, 255) : IM_COL32(34, 35, 42, 255),
-            2.0f * g_dpiScale);
-    }
-    if (selected) {
-        dl->AddRectFilled(
-            pos, ImVec2(pos.x + 3.0f * g_dpiScale, pos.y + height),
-            IM_COL32(13, 156, 235, 255), 1.0f * g_dpiScale);
-    }
+    const float d = g_dpiScale;
+    const ImVec2 end(pos.x + width, pos.y + height);
+    if (selected || hovered)
+        dl->AddRectFilled(pos, end, ImGui::GetColorU32(ImGui::IsItemActive()
+            ? SettingsUi::Rgb(0x0054AA) : selected ? SettingsUi::Action() : SettingsUi::Surface2()), 9*d);
     if (focused)
-        dl->AddRect(pos, ImVec2(pos.x + width, pos.y + height),
-                    ImGui::ColorConvertFloat4ToU32(SettingsUi::Accent()),
-                    2.0f * g_dpiScale);
-
-    const float codeSize = 20.0f * g_dpiScale;
-    const ImVec2 codeMin(pos.x + 9.0f * g_dpiScale,
-                         pos.y + (height - codeSize) * 0.5f);
-    const ImVec2 codeMax(codeMin.x + codeSize, codeMin.y + codeSize);
-    dl->AddRectFilled(codeMin, codeMax,
-                      selected ? IM_COL32(10, 119, 181, 255)
-                               : IM_COL32(49, 50, 59, 255),
-                      2.0f * g_dpiScale);
-    const float codeFontSize = ImGui::GetFontSize() * 0.68f;
-    const ImVec2 codeTextSize = ImGui::GetFont()->CalcTextSizeA(
-        codeFontSize, FLT_MAX, 0.0f, SettingsPageCode(page));
-    dl->AddText(ImGui::GetFont(), codeFontSize,
-                 ImVec2(codeMin.x + (codeSize - codeTextSize.x) * 0.5f,
-                        codeMin.y + (codeSize - codeTextSize.y) * 0.5f),
-                selected ? IM_COL32(241, 249, 255, 255)
-                         : IM_COL32(139, 143, 156, 255),
-                SettingsPageCode(page));
-    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
-                 ImVec2(pos.x + 38.0f * g_dpiScale,
-                        pos.y + (height - ImGui::GetFontSize()) * 0.5f),
-                selected ? IM_COL32(239, 244, 248, 255)
-                         : IM_COL32(184, 187, 198, 255),
-                label);
-
-    if (hovered && hint && hint[0]) {
+        dl->AddRect(pos, end, ImGui::GetColorU32(SettingsUi::Accent()), 9*d);
+    DrawSettingsIcon(dl, ImVec2(pos.x + 8*d, pos.y + height/2 - 11*d), 22*d, page);
+    dl->AddText(ImVec2(pos.x + 40*d, pos.y + (height - ImGui::GetFontSize()) * 0.5f),
+                selected ? IM_COL32_WHITE : ImGui::GetColorU32(SettingsUi::TextColor()), label);
+    if (hovered)
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal) && hint && hint[0]) {
         ImGui::BeginTooltip();
         ImGui::TextUnformatted(label);
         SettingsUi::Muted("%s", hint);
         ImGui::EndTooltip();
     }
 
-    if (pressed)
-        g_settingsPage = page;
     ImGui::PopID();
     return pressed;
 }
@@ -10102,45 +10245,38 @@ static void DrawSettingsStatusRail()
     }
 
     const float available = ImGui::GetContentRegionAvail().x;
-    const int columns = available > 840.0f * g_dpiScale ? 4 :
-                        (available > 430.0f * g_dpiScale ? 2 : 1);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+    const int columns = available > 640.0f * g_dpiScale ? 4 :
+                        (available > 320.0f * g_dpiScale ? 2 : 1);
+    const float d = g_dpiScale;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12*d, 8*d));
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(14*d, 5*d));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, SettingsUi::Surface1());
     ImGui::PushStyleColor(ImGuiCol_Border, SettingsUi::Hairline());
     ImGui::BeginChild("##status_strip", ImVec2(0.0f, 0.0f),
                       ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding |
                           ImGuiChildFlags_AutoResizeY,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    const ImVec2 stripPos = ImGui::GetWindowPos();
-    ImGui::GetWindowDrawList()->AddRectFilled(
-        ImVec2(stripPos.x + 1.0f, stripPos.y + 1.0f),
-        ImVec2(stripPos.x + 52.0f * g_dpiScale, stripPos.y + 3.0f * g_dpiScale),
-        ImGui::ColorConvertFloat4ToU32(SettingsUi::Accent()));
-
-    const auto drawCell = [](const char* label, const char* value,
-                             const char* detail, const ImVec4& color) {
-        const float contentWidth = ImGui::GetContentRegionAvail().x;
+    const auto drawCell = [d](const char* label, const char* value,
+                              const char* detail, const ImVec4& color) {
+        ImGui::PushFont(nullptr, 16*d);
         SettingsUi::Muted("%s", label);
+        ImGui::PopFont();
+        ImGui::PushFont(nullptr, 21*d);
         ImGui::TextColored(color, "%s", value);
-        if (detail && detail[0]) {
-            const float combined = ImGui::CalcTextSize(value).x +
-                ImGui::CalcTextSize(detail).x + 8.0f;
-            if (combined <= contentWidth)
-                ImGui::SameLine(0.0f, 8.0f);
-            SettingsUi::Muted("%s", detail);
-        }
+        ImGui::PopFont();
+        if (detail && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("%s", detail);
     };
 
     if (ImGui::BeginTable("##status_rail", columns,
                           ImGuiTableFlags_SizingStretchSame |
                               ImGuiTableFlags_BordersInnerV |
-                              ImGuiTableFlags_BordersInnerH)) {
+                              (columns < 4 ? ImGuiTableFlags_BordersInnerH : 0))) {
         ImGui::TableNextColumn();
         drawCell("覆盖层",
                  overlayActive ? "运行中" :
                      (g_Mode == MODE_CONFIG ? "待启动" : "已隐藏"),
-                 "实时状态",
+                 nullptr,
                  overlayActive ? SettingsUi::Success() : SettingsUi::Warning());
 
         ImGui::TableNextColumn();
@@ -10154,11 +10290,10 @@ static void DrawSettingsStatusRail()
         ImGui::TableNextColumn();
         drawCell("整机功耗", powerValue,
                  powerReady ? "自动融合" : "暂无来源",
-                 powerReady ? SettingsUi::Warning() : SettingsUi::MutedColor());
+                 powerReady ? SettingsUi::TextColor() : SettingsUi::MutedColor());
 
         ImGui::TableNextColumn();
-        drawCell("当前布局", CurrentLayoutName(), "当前配置",
-                 SettingsUi::Accent());
+        drawCell("当前布局", CurrentLayoutName(), nullptr, SettingsUi::TextColor());
         ImGui::EndTable();
     }
     ImGui::EndChild();
@@ -10167,76 +10302,100 @@ static void DrawSettingsStatusRail()
     ImGui::Spacing();
 }
 
+static void DrawSettingsMeter(const char* title, const char* detail, float percent,
+                              bool available, ImVec4 tint)
+{
+    const float d = g_dpiScale;
+    const bool valid = available && std::isfinite(percent) && percent >= 0.0f && percent <= 100.0f;
+    char value[24] = "N/A";
+    if (valid)
+        snprintf(value, sizeof(value), "%.0f%%", percent);
+    const float right = ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(value).x;
+    ImGui::TextUnformatted(title);
+    if (right > ImGui::GetItemRectSize().x + 8*d)
+        ImGui::SameLine(ImGui::GetCursorStartPos().x + right);
+    ImGui::TextColored(valid ? SettingsUi::TextColor() : SettingsUi::MutedColor(), "%s", value);
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const float w = ImGui::GetContentRegionAvail().x, h = 6*d;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(pos, ImVec2(pos.x+w, pos.y+h), ImGui::GetColorU32(SettingsUi::Rgb(0x46464C)), h/2);
+    if (valid && percent > 0.0f)
+        dl->AddRectFilled(pos, ImVec2(pos.x + w*percent/100.0f, pos.y+h), ImGui::GetColorU32(tint), h/2);
+    ImGui::Dummy(ImVec2(w, h));
+    if (detail && detail[0]) {
+        ImGui::PushFont(nullptr, 16*d);
+        SettingsUi::ElidedText(detail, SettingsUi::MutedColor());
+        ImGui::PopFont();
+    }
+}
+
 static void DrawSettingsHome(bool& changed)
 {
     DrawSettingsStatusRail();
     const std::string gpuNameSnapshot = GetGpuNameSnapshot();
-
-    const bool wide = ImGui::GetContentRegionAvail().x > 720.0f * g_dpiScale;
-    if (ImGui::BeginTable("##home_grid", wide ? 2 : 1,
-                          ImGuiTableFlags_SizingStretchSame)) {
-        ImGui::TableNextColumn();
-        if (SettingsUi::BeginCard("##home_hardware", "实时遥测",
-                                  "处理器与图形核心")) {
-            ImGui::TextWrapped("CPU  %s", g_cpuName);
-            ImGui::TextWrapped("GPU  %s", gpuNameSnapshot.c_str());
-            ImGui::Spacing();
-            SettingsUi::Muted("CPU 使用率");
-            ImGui::ProgressBar(std::clamp(g_FeatureContext.cpuUsage / 100.0f, 0.0f, 1.0f),
-                               ImVec2(-1.0f, 0.0f));
-            SettingsUi::Muted("GPU 使用率");
-            if (g_FeatureContext.hasGpuUsage)
-                ImGui::ProgressBar(std::clamp(g_FeatureContext.gpuUsage / 100.0f, 0.0f, 1.0f),
-                                   ImVec2(-1.0f, 0.0f));
-            else
-                SettingsUi::Muted("N/A");
-        }
-        SettingsUi::EndCard();
-
-        if (SettingsUi::BeginCard("##home_power", "整机功耗模型")) {
-            if (g_FeatureContext.hasEstimatedSystemPower) {
-                ImGui::SetWindowFontScale(1.35f);
-                ImGui::TextColored(SettingsUi::Accent(), "%s%.0f W",
-                                   g_FeatureContext.systemPowerEstimated ? "≈" : "",
-                                   g_FeatureContext.estimatedSystemPowerW);
-                ImGui::SetWindowFontScale(1.0f);
-                ImGui::TextWrapped("%s",
-                    g_FeatureContext.automaticSystemPowerSource[0]
-                        ? g_FeatureContext.automaticSystemPowerSource
-                        : "自动来源");
-                ImGui::ProgressBar(
-                    g_FeatureContext.systemPowerEstimateConfidence / 100.0f,
-                    ImVec2(-1.0f, 0.0f), "模型置信度");
-            } else {
-                SettingsUi::Status("整机功耗：", "N/A", false);
-                SettingsUi::Muted("打开“提醒与功耗”查看来源和传感器状态。");
-            }
-        }
-        SettingsUi::EndCard();
-
-        ImGui::TableNextColumn();
-        if (SettingsUi::BeginCard("##home_quick", "快捷控制",
-                                  "常用启动与显示选项")) {
-            changed |= DrawWindowsStartupToggle();
-            changed |= SettingsUi::CheckboxRow("启动后直接显示覆盖层", &g_Config.autoStart);
-            changed |= SettingsUi::CheckboxRow("显示 FPS", &g_Config.showFPS);
-            changed |= SettingsUi::CheckboxRow("显示下载速度", &g_Config.showNetworkDownload);
-            changed |= SettingsUi::CheckboxRow("显示上传速度", &g_Config.showNetworkUpload);
-        }
-        SettingsUi::EndCard();
-
-        if (SettingsUi::BeginCard("##home_profile", "当前显示配置",
-                                  "覆盖层渲染参数")) {
-            SettingsUi::Status("布局：", CurrentLayoutName(), true);
-            ImGui::Text("缩放：%d%%", g_Config.overlayScale);
-            ImGui::Text("刷新：%d ms", g_Config.refreshMs);
-            ImGui::Text("温度：%s", g_Config.useFahrenheit ? "华氏度" : "摄氏度");
-            if (ImGui::Button("打开游戏内监控设置", ImVec2(-1.0f, 0.0f)))
-                g_settingsPage = SETTINGS_OVERLAY;
-        }
-        SettingsUi::EndCard();
-        ImGui::EndTable();
+    const float d = g_dpiScale;
+    const bool wide = ImGui::GetContentRegionAvail().x > 700.0f*d;
+    if (!ImGui::BeginTable("##home_grid", wide ? 2 : 1, ImGuiTableFlags_SizingStretchSame))
+        return;
+    ImGui::TableNextColumn();
+    if (SettingsUi::BeginCard("##home_hardware", "硬件负载")) {
+        DrawSettingsMeter("CPU 使用率", g_cpuName, g_FeatureContext.cpuUsage,
+                          g_Mode == MODE_OVERLAY, SettingsUi::Accent());
+        ImGui::Spacing();
+        DrawSettingsMeter("GPU 使用率", gpuNameSnapshot.c_str(), g_FeatureContext.gpuUsage,
+                          g_FeatureContext.hasGpuUsage, SettingsUi::Violet());
+        ImGui::Spacing();
+        if (ImGui::Button("查看硬件与诊断", ImVec2(-1, 32*d)))
+            OpenSettingsPage(SETTINGS_HARDWARE);
     }
+    SettingsUi::EndCard();
+    if (SettingsUi::BeginCard("##home_power", "整机功耗")) {
+        if (g_FeatureContext.hasEstimatedSystemPower) {
+            const char* source = g_FeatureContext.automaticSystemPowerSource;
+            DrawSettingsMeter("数据质量", source[0] ? source : "自动来源",
+                              static_cast<float>(g_FeatureContext.systemPowerEstimateConfidence),
+                              true, SettingsUi::Success());
+        } else {
+            SettingsUi::MutedWrapped("暂无整机功耗数据，请检查功耗来源和传感器状态。");
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("查看实时功耗", ImVec2(-1, 32*d)))
+            OpenSettingsPage(SETTINGS_POWER, 1);
+    }
+    SettingsUi::EndCard();
+
+    ImGui::TableNextColumn();
+    if (SettingsUi::BeginCard("##home_quick", "常用开关")) {
+        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(0, 4*d));
+        changed |= SettingsUi::CheckboxRow("显示 FPS", &g_Config.showFPS);
+        changed |= SettingsUi::CheckboxRow("显示本地时间", &g_Config.showTime);
+        changed |= SettingsUi::CheckboxRow("显示下载速度", &g_Config.showNetworkDownload);
+        changed |= SettingsUi::CheckboxRow("显示上传速度", &g_Config.showNetworkUpload);
+        ImGui::PopStyleVar();
+        ImGui::Spacing();
+        if (ImGui::Button("选择监控指标", ImVec2(-1, 32*d)))
+            OpenSettingsPage(SETTINGS_MONITOR);
+    }
+    SettingsUi::EndCard();
+    if (SettingsUi::BeginCard("##home_profile", "显示设置")) {
+        if (ImGui::BeginTable("##display_summary", 3, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextColumn();
+            SettingsUi::Muted("缩放");
+            ImGui::Text("%d%%", g_Config.overlayScale);
+            ImGui::TableNextColumn();
+            SettingsUi::Muted("刷新间隔");
+            ImGui::Text("%d ms", g_Config.refreshMs);
+            ImGui::TableNextColumn();
+            SettingsUi::Muted("温度单位");
+            ImGui::TextUnformatted(g_Config.useFahrenheit ? "华氏度" : "摄氏度");
+            ImGui::EndTable();
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("调整外观与布局", ImVec2(-1, 32*d)))
+            OpenSettingsPage(SETTINGS_OVERLAY);
+    }
+    SettingsUi::EndCard();
+    ImGui::EndTable();
 }
 
 static void DrawSettingsMonitor(bool& changed)
@@ -10244,74 +10403,120 @@ static void DrawSettingsMonitor(bool& changed)
     const bool wide = ImGui::GetContentRegionAvail().x > 720.0f * g_dpiScale;
     if (ImGui::BeginTable("##monitor_grid", wide ? 2 : 1,
                           ImGuiTableFlags_SizingStretchSame)) {
-        ImGui::TableNextColumn();
-        if (SettingsUi::BeginCard("##basic_metrics", "基础信息", "帧率、程序和时间")) {
-            changed |= SettingsUi::CheckboxRow("FPS 计数器", &g_Config.showFPS);
-            if (g_Config.showFPS) {
-                changed |= SettingsUi::CheckboxRow("使用最近 60 秒平均 FPS", &g_Config.useAverageFPS);
-                changed |= SettingsUi::CheckboxRow("自定义 FPS 颜色阈值", &g_Config.customFpsColors);
-                ImGui::BeginDisabled(!g_Config.customFpsColors);
-                changed |= SettingsUi::SliderIntRow("红色上限", "##fps_warning_threshold",
-                                            &g_Config.fpsWarningThreshold,
-                                            15, g_Config.fpsGoodThreshold - 1, "%d FPS");
-                changed |= SettingsUi::SliderIntRow("绿色起点", "##fps_good_threshold",
-                                            &g_Config.fpsGoodThreshold,
-                                            g_Config.fpsWarningThreshold + 1, 240, "%d FPS");
-                ImGui::EndDisabled();
+        const auto frameRate = [&] {
+            if (SettingsUi::BeginCard("##basic_metrics", "帧率", "FPS 与颜色阈值")) {
+                changed |= SettingsUi::CheckboxRow("FPS 计数器", &g_Config.showFPS);
+                if (g_Config.showFPS) {
+                    changed |= SettingsUi::CheckboxRow("使用最近 60 秒平均 FPS", &g_Config.useAverageFPS);
+                    changed |= SettingsUi::CheckboxRow("自定义 FPS 颜色阈值", &g_Config.customFpsColors);
+                    ImGui::BeginDisabled(!g_Config.customFpsColors);
+                    changed |= SettingsUi::SliderIntRow("红色上限", "##fps_warning_threshold",
+                                                &g_Config.fpsWarningThreshold,
+                                                15, g_Config.fpsGoodThreshold - 1, "%d FPS");
+                    changed |= SettingsUi::SliderIntRow("绿色起点", "##fps_good_threshold",
+                                                &g_Config.fpsGoodThreshold,
+                                                g_Config.fpsWarningThreshold + 1, 240, "%d FPS");
+                    ImGui::EndDisabled();
+                }
             }
-            changed |= SettingsUi::CheckboxRow("进程名称", &g_Config.showProcessName);
-            changed |= SettingsUi::CheckboxRow("本地时间", &g_Config.showTime);
-            if (g_Config.showTime) {
-                changed |= SettingsUi::CheckboxRow("显示秒数", &g_Config.timeShowSeconds);
-                const char* timeFormats[] = { "24 小时制", "12 小时制" };
-                SettingsUi::Muted("时间格式");
-                ImGui::SetNextItemWidth(-1.0f);
-                changed |= ImGui::Combo("##time_format", &g_Config.timeFormat, timeFormats, 2);
+            SettingsUi::EndCard();
+        };
+        const auto clock = [&] {
+            if (SettingsUi::BeginCard("##clock_metrics", "进程与时间")) {
+                changed |= SettingsUi::CheckboxRow("进程名称", &g_Config.showProcessName);
+                changed |= SettingsUi::CheckboxRow("本地时间", &g_Config.showTime);
+                if (g_Config.showTime) {
+                    changed |= SettingsUi::CheckboxRow("显示秒数", &g_Config.timeShowSeconds);
+                    const char* timeFormats[] = { "24 小时制", "12 小时制" };
+                    SettingsUi::Muted("时间格式");
+                    ImGui::SetNextItemWidth(-1.0f);
+                    changed |= ImGui::Combo("##time_format", &g_Config.timeFormat, timeFormats, 2);
+                }
             }
-        }
-        SettingsUi::EndCard();
-
+            SettingsUi::EndCard();
+        };
+        const auto cpu = [&] {
+            if (SettingsUi::BeginCard("##cpu_metrics", "处理器", "CPU")) {
+                changed |= SettingsUi::CheckboxRow("使用率##cpu", &g_Config.showCpuUsage);
+                changed |= SettingsUi::CheckboxRow("温度##cpu", &g_Config.showCpuTemp);
+                changed |= SettingsUi::CheckboxRow("功耗##cpu", &g_Config.showCpuPower);
+                changed |= SettingsUi::CheckboxRow("CPU 风扇", &g_Config.showCpuFan);
+                changed |= SettingsUi::CheckboxRow("系统风扇", &g_Config.showSystemFan);
+                changed |= SettingsUi::CheckboxRow("核心频率##cpu", &g_Config.showCpuFreq);
+            }
+            SettingsUi::EndCard();
+        };
+        const auto gpu = [&] {
+            if (SettingsUi::BeginCard("##gpu_metrics", "显卡", "GPU 与显存")) {
+                changed |= SettingsUi::CheckboxRow("使用率##gpu", &g_Config.showGpuUsage);
+                changed |= SettingsUi::CheckboxRow("温度##gpu", &g_Config.showGpuTemp);
+                changed |= SettingsUi::CheckboxRow("功耗##gpu", &g_Config.showGpuPower);
+                changed |= SettingsUi::CheckboxRow("GPU 风扇", &g_Config.showGpuFan);
+                changed |= SettingsUi::CheckboxRow("核心频率##gpu", &g_Config.showGpuCoreFreq);
+                changed |= SettingsUi::CheckboxRow("显存百分比", &g_Config.showVRAMPercent);
+                changed |= SettingsUi::CheckboxRow("显存已用 / 总量", &g_Config.showVRAMUsage);
+                changed |= SettingsUi::CheckboxRow("显存温度", &g_Config.showGpuMemTemp);
+            }
+            SettingsUi::EndCard();
+        };
+        const auto memory = [&] {
+            if (SettingsUi::BeginCard("##memory_metrics", "内存与存储", "容量、占用和温度")) {
+                changed |= SettingsUi::CheckboxRow("内存百分比", &g_Config.showRAMPercent);
+                changed |= SettingsUi::CheckboxRow("内存已用 / 总量", &g_Config.showRAMUsage);
+                changed |= SettingsUi::CheckboxRow("硬盘温度", &g_Config.showDiskTemp);
+                changed |= SettingsUi::CheckboxRow("内存条温度", &g_Config.showMemoryTemp);
+            }
+            SettingsUi::EndCard();
+        };
+        const auto network = [&] {
+            if (SettingsUi::BeginCard("##network_metrics", "网络", "下载与上传独立控制")) {
+                changed |= SettingsUi::CheckboxRow("下载速度", &g_Config.showNetworkDownload);
+                changed |= SettingsUi::CheckboxRow("上传速度", &g_Config.showNetworkUpload);
+            }
+            SettingsUi::EndCard();
+        };
         ImGui::TableNextColumn();
-        if (SettingsUi::BeginCard("##cpu_metrics", "处理器", "CPU 实时指标")) {
-            changed |= SettingsUi::CheckboxRow("使用率##cpu", &g_Config.showCpuUsage);
-            changed |= SettingsUi::CheckboxRow("温度##cpu", &g_Config.showCpuTemp);
-            changed |= SettingsUi::CheckboxRow("功耗##cpu", &g_Config.showCpuPower);
-            changed |= SettingsUi::CheckboxRow("风扇转速##cpu", &g_Config.showCpuFan);
-            changed |= SettingsUi::CheckboxRow("核心频率##cpu", &g_Config.showCpuFreq);
+        frameRate();
+        if (wide) {
+            cpu();
+            network();
+            ImGui::TableNextColumn();
+            clock();
+            gpu();
+            memory();
+        } else {
+            clock();
+            cpu();
+            gpu();
+            memory();
+            network();
         }
-        SettingsUi::EndCard();
-
-        ImGui::TableNextColumn();
-        if (SettingsUi::BeginCard("##gpu_metrics", "图形处理器", "GPU 与散热指标")) {
-            changed |= SettingsUi::CheckboxRow("使用率##gpu", &g_Config.showGpuUsage);
-            changed |= SettingsUi::CheckboxRow("温度##gpu", &g_Config.showGpuTemp);
-            changed |= SettingsUi::CheckboxRow("功耗##gpu", &g_Config.showGpuPower);
-            changed |= SettingsUi::CheckboxRow("GPU 风扇", &g_Config.showGpuFan);
-            changed |= SettingsUi::CheckboxRow("系统风扇", &g_Config.showSystemFan);
-            changed |= SettingsUi::CheckboxRow("核心频率##gpu", &g_Config.showGpuCoreFreq);
-            changed |= SettingsUi::CheckboxRow("显存温度", &g_Config.showGpuMemTemp);
-        }
-        SettingsUi::EndCard();
-
-        ImGui::TableNextColumn();
-        if (SettingsUi::BeginCard("##memory_metrics", "内存与存储", "容量、占用和温度")) {
-            changed |= SettingsUi::CheckboxRow("显存百分比", &g_Config.showVRAMPercent);
-            changed |= SettingsUi::CheckboxRow("显存已用 / 总量", &g_Config.showVRAMUsage);
-            changed |= SettingsUi::CheckboxRow("内存百分比", &g_Config.showRAMPercent);
-            changed |= SettingsUi::CheckboxRow("内存已用 / 总量", &g_Config.showRAMUsage);
-            changed |= SettingsUi::CheckboxRow("硬盘温度", &g_Config.showDiskTemp);
-            changed |= SettingsUi::CheckboxRow("内存条温度", &g_Config.showMemoryTemp);
-        }
-        SettingsUi::EndCard();
-
-        ImGui::TableNextColumn();
-        if (SettingsUi::BeginCard("##network_metrics", "网络", "下载与上传独立控制")) {
-            changed |= SettingsUi::CheckboxRow("下载速度", &g_Config.showNetworkDownload);
-            changed |= SettingsUi::CheckboxRow("上传速度", &g_Config.showNetworkUpload);
-        }
-        SettingsUi::EndCard();
         ImGui::EndTable();
     }
+}
+
+static bool SettingsChoice(const char* label, int* value, int option)
+{
+    const bool selected = *value == option;
+    if (selected) {
+        ImGui::PushStyleColor(ImGuiCol_Button, SettingsUi::Action());
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, SettingsUi::Rgb(0x0071E3));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, SettingsUi::Rgb(0x0054AA));
+    }
+    const bool pressed = ImGui::Button(label, ImVec2(-1, 32*g_dpiScale));
+    if (selected) {
+        ImGui::PopStyleColor(3);
+        const ImVec2 p = ImGui::GetItemRectMin(), size = ImGui::GetItemRectSize();
+        const float d = g_dpiScale;
+        if (size.x > ImGui::CalcTextSize(label).x + 54*d) {
+            const float x = p.x + size.x - 15*d, y = p.y + size.y/2;
+            const ImVec2 tick[] = {{x-5*d,y}, {x-2*d,y+3*d}, {x+5*d,y-4*d}};
+            ImGui::GetWindowDrawList()->AddPolyline(tick, 3, IM_COL32_WHITE, 0, 1.6f*d);
+        }
+    }
+    if (pressed)
+        *value = option;
+    return pressed && !selected;
 }
 
 static void DrawSettingsOverlay(bool& changed)
@@ -10320,14 +10525,73 @@ static void DrawSettingsOverlay(bool& changed)
     if (ImGui::BeginTable("##overlay_grid", wide ? 2 : 1,
                           ImGuiTableFlags_SizingStretchSame)) {
         ImGui::TableNextColumn();
-        if (SettingsUi::BeginCard("##layout_style", "监控样式", "参考 GamePP 的集中式选择区")) {
-            changed |= ImGui::RadioButton("垂直排列", &g_Config.layoutStyle, LAYOUT_VERTICAL);
-            changed |= ImGui::RadioButton("水平紧凑", &g_Config.layoutStyle, LAYOUT_HORIZONTAL);
-            changed |= ImGui::RadioButton("Steam 风格栏", &g_Config.layoutStyle, LAYOUT_STEAM);
-            changed |= ImGui::RadioButton("游戏加加风格", &g_Config.layoutStyle, LAYOUT_GAMEPP);
+        if (SettingsUi::BeginCard("##layout_style", "监控样式")) {
+            const int columns = ImGui::GetContentRegionAvail().x > 292*g_dpiScale ? 2 : 1;
+            if (ImGui::BeginTable("##layouts", columns, ImGuiTableFlags_SizingStretchSame)) {
+                ImGui::TableNextColumn();
+                changed |= SettingsChoice("垂直排列", &g_Config.layoutStyle, LAYOUT_VERTICAL);
+                ImGui::TableNextColumn();
+                changed |= SettingsChoice("水平紧凑", &g_Config.layoutStyle, LAYOUT_HORIZONTAL);
+                ImGui::TableNextColumn();
+                changed |= SettingsChoice("Steam 风格栏", &g_Config.layoutStyle, LAYOUT_STEAM);
+                ImGui::TableNextColumn();
+                changed |= SettingsChoice("游戏加加风格", &g_Config.layoutStyle, LAYOUT_GAMEPP);
+                ImGui::EndTable();
+            }
         }
         SettingsUi::EndCard();
 
+        if (SettingsUi::BeginCard("##position", "位置与单位")) {
+            int prevPos = g_Config.position;
+            if (ImGui::BeginTable("##position_grid", 3, ImGuiTableFlags_SizingStretchSame)) {
+                ImGui::TableNextColumn(); changed |= SettingsChoice("左上", &g_Config.position, POS_TOP_LEFT);
+                ImGui::TableNextColumn(); changed |= SettingsChoice("上中", &g_Config.position, POS_TOP_CENTER);
+                ImGui::TableNextColumn(); changed |= SettingsChoice("右上", &g_Config.position, POS_TOP_RIGHT);
+                ImGui::TableNextColumn(); changed |= SettingsChoice("左下", &g_Config.position, POS_BOTTOM_LEFT);
+                ImGui::TableNextColumn(); changed |= SettingsChoice("下中", &g_Config.position, POS_BOTTOM_CENTER);
+                ImGui::TableNextColumn(); changed |= SettingsChoice("右下", &g_Config.position, POS_BOTTOM_RIGHT);
+                ImGui::EndTable();
+            }
+            if (g_Config.position != prevPos) {
+                g_Config.customX = -1.0f;
+                g_Config.customY = -1.0f;
+                g_overlayForceCornerSnap = true;
+            }
+            if (ImGui::Button("重置拖动位置", ImVec2(-1.0f, 0.0f))) {
+                g_Config.customX = -1.0f;
+                g_Config.customY = -1.0f;
+                g_overlayForceCornerSnap = true;
+                changed = true;
+            }
+            int tempUnit = g_Config.useFahrenheit ? 1 : 0;
+            if (ImGui::BeginTable("##temperature_units", 2, ImGuiTableFlags_SizingStretchSame)) {
+                ImGui::TableNextColumn();
+                changed |= SettingsChoice("摄氏度", &tempUnit, 0);
+                ImGui::TableNextColumn();
+                changed |= SettingsChoice("华氏度", &tempUnit, 1);
+                ImGui::EndTable();
+                g_Config.useFahrenheit = tempUnit == 1;
+            }
+        }
+        SettingsUi::EndCard();
+
+        if (g_Config.layoutStyle == LAYOUT_GAMEPP) {
+            if (SettingsUi::BeginCard("##gamepp_options", "游戏加加布局",
+                                      "保留原横向分段与指标顺序")) {
+                const char* presets[] = { "480", "720", "1080", "2K", "4K" };
+                SettingsUi::Muted("字体预设");
+                ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(3*g_dpiScale, 4*g_dpiScale));
+                if (ImGui::BeginTable("##presets", 5, ImGuiTableFlags_SizingStretchSame)) {
+                    for (int i = 0; i < 5; ++i) {
+                        ImGui::TableNextColumn();
+                        changed |= SettingsChoice(presets[i], &g_Config.gameppFontPreset, i);
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::PopStyleVar();
+            }
+            SettingsUi::EndCard();
+        }
         ImGui::TableNextColumn();
         if (SettingsUi::BeginCard("##appearance", "显示效果")) {
             if (SettingsUi::BeginControlRow("数值配色")) {
@@ -10380,68 +10644,43 @@ static void DrawSettingsOverlay(bool& changed)
             }
             changed |= SettingsUi::SliderIntRow("覆盖层缩放", "##overlay_scale", &g_Config.overlayScale,
                                         50, 200, "%d%%");
-            changed |= SettingsUi::SliderIntRow("背景不透明度", "##overlay_opacity", &g_Config.opacity,
-                                        30, 100, "%d%%");
+            ImGui::Separator();
+            changed |= SettingsUi::CheckboxRow("监控条毛玻璃", &g_Config.overlayGlass);
+            if (g_Config.overlayGlass) {
+                ImGui::BeginDisabled(!GlassBackdrop::allowed || GlassBackdrop::panelFailed);
+                changed |= SettingsUi::SliderIntRow("模糊强度", "##overlay_blur_strength",
+                                                    &g_Config.overlayBlurStrength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::EndDisabled();
+                changed |= SettingsUi::SliderIntRow("背景透明度", "##overlay_transparency",
+                                                    &g_Config.overlayTransparency, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+                if (!GlassBackdrop::allowed || GlassBackdrop::panelFailed)
+                    SettingsUi::MutedWrapped("系统模糊不可用，仍可调节背景透明度。");
+                else if (g_Config.overlayTransparency == 0)
+                    SettingsUi::MutedWrapped("背景已完全不透明。提高透明度即可看到模糊效果。");
+                else
+                    SettingsUi::MutedWrapped("强度越高，背景越模糊。透明度越高，底色越淡。文字保持清晰。");
+            } else {
+                changed |= SettingsUi::SliderIntRow("背景不透明度", "##overlay_opacity",
+                                                    &g_Config.opacity, 30, 100, "%d%%");
+            }
+            ImGui::Separator();
+            changed |= SettingsUi::CheckboxRow("设置窗口毛玻璃", &g_Config.settingsGlass);
+            if (g_Config.settingsGlass && !GlassBackdrop::allowed)
+                SettingsUi::MutedWrapped("系统透明效果不可用，设置窗口已保留原背景。");
             changed |= SettingsUi::SliderIntRow("刷新时间", "##overlay_refresh", &g_Config.refreshMs,
                                         250, 5000, "%d ms");
             changed |= SettingsUi::CheckboxRow("拖动时吸附屏幕边缘", &g_Config.monitorSnap);
         }
         SettingsUi::EndCard();
 
-        ImGui::TableNextColumn();
-        if (SettingsUi::BeginCard("##position", "位置与单位")) {
-            int prevPos = g_Config.position;
-            if (ImGui::BeginTable("##position_grid", 3, ImGuiTableFlags_SizingStretchSame)) {
-                ImGui::TableNextColumn(); changed |= ImGui::RadioButton("左上", &g_Config.position, POS_TOP_LEFT);
-                ImGui::TableNextColumn(); changed |= ImGui::RadioButton("上中", &g_Config.position, POS_TOP_CENTER);
-                ImGui::TableNextColumn(); changed |= ImGui::RadioButton("右上", &g_Config.position, POS_TOP_RIGHT);
-                ImGui::TableNextColumn(); changed |= ImGui::RadioButton("左下", &g_Config.position, POS_BOTTOM_LEFT);
-                ImGui::TableNextColumn(); changed |= ImGui::RadioButton("下中", &g_Config.position, POS_BOTTOM_CENTER);
-                ImGui::TableNextColumn(); changed |= ImGui::RadioButton("右下", &g_Config.position, POS_BOTTOM_RIGHT);
-                ImGui::EndTable();
-            }
-            if (g_Config.position != prevPos) {
-                g_Config.customX = -1.0f;
-                g_Config.customY = -1.0f;
-                g_overlayForceCornerSnap = true;
-            }
-            if (ImGui::Button("重置拖动位置", ImVec2(-1.0f, 0.0f))) {
-                g_Config.customX = -1.0f;
-                g_Config.customY = -1.0f;
-                g_overlayForceCornerSnap = true;
-                changed = true;
-            }
-            int tempUnit = g_Config.useFahrenheit ? 1 : 0;
-            if (ImGui::RadioButton("摄氏度", &tempUnit, 0)) {
-                g_Config.useFahrenheit = false;
-                changed = true;
-            }
-            ImGui::SameLine();
-            if (ImGui::RadioButton("华氏度", &tempUnit, 1)) {
-                g_Config.useFahrenheit = true;
-                changed = true;
-            }
-        }
-        SettingsUi::EndCard();
-
-        if (g_Config.layoutStyle == LAYOUT_GAMEPP) {
-            ImGui::TableNextColumn();
-            if (SettingsUi::BeginCard("##gamepp_options", "游戏加加布局",
-                                      "保留原横向分段与指标顺序")) {
-                const char* presets[] = { "480", "720", "1080", "2K", "4K" };
-                SettingsUi::Muted("字体预设");
-                for (int i = 0; i < 5; ++i) {
-                    if (i > 0) ImGui::SameLine();
-                    changed |= ImGui::RadioButton(presets[i], &g_Config.gameppFontPreset, i);
-                }
-            }
-            SettingsUi::EndCard();
-        }
         ImGui::EndTable();
     }
+}
 
+static void DrawGameExclusions(bool& changed)
+{
     if (SettingsUi::BeginCard(
-            "##game_recognition_exclusions", "游戏识别排除应用",
+            "##game_recognition_exclusions", "排除应用",
             "按 EXE 文件名匹配，可随时添加或移除")) {
         SettingsUi::MutedWrapped(
             "列表中的应用不会被当作游戏，也不会成为 FPS 目标或生成游戏报告。"
@@ -10519,89 +10758,68 @@ static void DrawSettingsOverlay(bool& changed)
 
 static void DrawSettingsControl(bool& changed)
 {
-    if (SettingsUi::BeginCard("##hotkeys", "快捷键", "按 ESC 可取消录制")) {
-        ImGui::Text("显示 / 隐藏");
-        ImGui::SameLine(160.0f * g_dpiScale);
-        if (g_listeningFor == 1) {
-            ImGui::TextColored(ImVec4(1,.8f,.2f,1), "请按任意键...");
-            ImGui::SameLine();
-            if (ImGui::SmallButton("取消##live1")) g_listeningFor = 0;
-        } else {
-            ImGui::Text("%s", GetKeyName(g_Config.toggleKey));
-            ImGui::SameLine();
-            if (ImGui::SmallButton("更改##live1")) g_listeningFor = 1;
-        }
-        ImGui::Text("退出程序");
-        ImGui::SameLine(160.0f * g_dpiScale);
-        if (g_listeningFor == 2) {
-            ImGui::TextColored(ImVec4(1,.8f,.2f,1), "请按任意键...");
-            ImGui::SameLine();
-            if (ImGui::SmallButton("取消##live2")) g_listeningFor = 0;
-        } else {
-            ImGui::Text("%s", GetKeyName(g_Config.exitKey));
-            ImGui::SameLine();
-            if (ImGui::SmallButton("更改##live2")) g_listeningFor = 2;
-        }
-        ImGui::Text("切换布局");
-        ImGui::SameLine(160.0f * g_dpiScale);
-        if (g_listeningFor == 3) {
-            ImGui::TextColored(ImVec4(1,.8f,.2f,1), "请按任意键...");
-            ImGui::SameLine();
-            if (ImGui::SmallButton("取消##live3")) g_listeningFor = 0;
-        } else {
-            ImGui::Text("%s", GetKeyName(g_Config.layoutSwitchKey));
-            ImGui::SameLine();
-            if (ImGui::SmallButton("更改##live3")) g_listeningFor = 3;
-        }
+    if (SettingsUi::BeginCard("##startup", "启动行为")) {
+        changed |= DrawWindowsStartupToggle();
+        changed |= SettingsUi::CheckboxRow("启动时显示覆盖层", &g_Config.autoStart);
+        SettingsUi::Muted("系统自启动与程序启动后的显示模式相互独立。");
     }
     SettingsUi::EndCard();
 
-    if (SettingsUi::BeginCard("##startup", "启动行为")) {
-        changed |= DrawWindowsStartupToggle();
-        changed |= SettingsUi::CheckboxRow("启动后直接显示覆盖层", &g_Config.autoStart);
-        SettingsUi::Muted("系统自启动与程序启动后的显示模式相互独立。");
+    if (SettingsUi::BeginCard("##hotkeys", "快捷键", "按 ESC 可取消录制")) {
+        const auto keyRow = [](const char* label, int key, int id) {
+            const bool recording = g_listeningFor == id;
+            const float d = g_dpiScale;
+            ImGui::PushID(id);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(label);
+            const float w = ImGui::GetContentRegionAvail().x;
+            ImGui::SameLine(ImGui::GetCursorStartPos().x + w - 200*d);
+            ImGui::TextColored(recording ? SettingsUi::Warning() : SettingsUi::TextColor(),
+                               "%s", recording ? "请按任意键" : GetKeyName(key));
+            ImGui::SameLine(ImGui::GetCursorStartPos().x + w - 76*d);
+            if (ImGui::Button(recording ? "取消" : "更改", ImVec2(76*d, 0)))
+                g_listeningFor = recording ? 0 : id;
+            ImGui::PopID();
+        };
+        keyRow("显示或隐藏覆盖层", g_Config.toggleKey, 1);
+        keyRow("切换布局", g_Config.layoutSwitchKey, 3);
+        keyRow("退出程序", g_Config.exitKey, 2);
     }
     SettingsUi::EndCard();
 }
 
 static void DrawSettingsDesktop(bool& changed)
 {
-    if (SettingsUi::BeginCard("##brimdeck_companion", "BrimDeck 灵动岛")) {
-        SettingsUi::MutedWrapped("打开独立灵动岛，音乐、AI 用量和窗口设置由 BrimDeck 管理。"
-            "监控页可读取 FPSOverlay 的帧率、温度和功耗；两个程序可以分别关闭。");
-        if (ImGui::Button("打开或设置 BrimDeck", ImVec2(-1.0f, 0.0f))) {
-#if defined(FPSOVERLAY_UI_QA)
-            MessageBoxW(g_hwnd, L"界面测试不会启动 BrimDeck。", L"FPSOverlay UI QA", MB_OK);
-#else
-            const auto path = std::filesystem::path(g_executablePathWide).parent_path() /
-                              L"BrimDeck" / L"BrimDeck.exe";
-            const HRESULT result = BrimDeckLauncher::Open(path);
-            if (FAILED(result)) {
-                LogLine("BrimDeck launch failed: HRESULT=0x%08lX", static_cast<unsigned long>(result));
-                MessageBoxW(g_hwnd, L"无法打开 BrimDeck。请确认组件完整，且 Windows 桌面外壳正在运行。",
-                            L"FPSOverlay", MB_OK | MB_ICONWARNING);
-            }
-#endif
+    if (SettingsUi::BeginCard("##desktop_only", "自动隐藏", "选择一种规则")) {
+        int mode = !g_Config.desktopOnlyMode ? 0 :
+            (g_Config.videoFullscreenDetectionEnabled ? 1 : 2);
+        const int previous = mode;
+        if (ImGui::BeginTable("##visibility_modes", 3, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextColumn(); SettingsChoice("不自动隐藏", &mode, 0);
+            ImGui::TableNextColumn(); SettingsChoice("仅全屏视频", &mode, 1);
+            ImGui::TableNextColumn(); SettingsChoice("最大化或全屏", &mode, 2);
+            ImGui::EndTable();
         }
-    }
-    SettingsUi::EndCard();
-    if (SettingsUi::BeginCard("##desktop_only", "仅桌面显示监测",
-                              "桌面专用显示模式")) {
-        changed |= SettingsUi::CheckboxRow("启用仅桌面显示", &g_Config.desktopOnlyMode);
-        SettingsUi::MutedWrapped(
-            "开启后，明确的普通应用最大化或全屏时临时隐藏 Overlay；"
-            "检测到游戏时优先保持显示，返回桌面后按原来的手动显示状态恢复。");
-        changed |= SettingsUi::CheckboxRow("视频全屏时隐藏监测",
-                                   &g_Config.videoFullscreenDetectionEnabled);
-        SettingsUi::MutedWrapped(
-            "开启后，仅在浏览器、播放器或 B 站客户端正在播放并进入视频全屏时"
-            "隐藏 Overlay；只打开客户端、窗口播放视频或暂停时仍保持显示。"
-            "此选项依赖 Windows 音频会话、窗口范围和进程识别，无法确认播放状态"
-            "时默认保持显示；关闭后沿用原来的普通全屏隐藏规则。需要同时启用"
-            "“仅桌面显示”才会生效。");
+        if (mode != previous) {
+            g_Config.desktopOnlyMode = mode != 0;
+            if (mode != 0)
+                g_Config.videoFullscreenDetectionEnabled = mode == 1;
+            changed = true;
+        }
+        if (mode == 1) {
+            SettingsUi::MutedWrapped("仅在前台全屏播放视频时隐藏。退出全屏、切换应用或检测到暂停后恢复显示。");
+            SettingsUi::MutedWrapped("普通最大化、窗口播放和游戏保持显示。无法确认播放状态时保持显示。");
+        } else if (mode == 2) {
+            SettingsUi::MutedWrapped("普通应用最大化或全屏时隐藏，返回桌面或进入游戏后恢复显示。");
+        } else {
+            SettingsUi::MutedWrapped("切换应用、播放视频或进入全屏时，监控条保持当前显示状态。");
+        }
+        ImGui::Separator();
         ImGui::Spacing();
-        if (!g_Config.desktopOnlyMode) {
-            SettingsUi::Status("当前状态：", "未启用", false);
+        if (!g_OvlVisible) {
+            SettingsUi::Status("当前状态：", "已手动隐藏", false);
+        } else if (!g_Config.desktopOnlyMode) {
+            SettingsUi::Status("当前状态：", "自动隐藏已关闭", true);
         } else if (g_DesktopVisibilityState == DESKTOP_VISIBILITY_GAME) {
             SettingsUi::Status("当前状态：", "已识别游戏，监测保持显示", true);
         } else if (g_DesktopVisibilityState == DESKTOP_VISIBILITY_EVALUATING) {
@@ -10611,26 +10829,14 @@ static void DrawSettingsDesktop(bool& changed)
         } else if (g_DesktopVisibilityState == DESKTOP_VISIBILITY_VIDEO_HIDDEN) {
             SettingsUi::Status("当前状态：", "视频全屏播放，监测已临时隐藏", false);
         } else {
-            SettingsUi::Status("当前状态：", "桌面监测显示中", true);
+            SettingsUi::Status("当前状态：", "监控条显示中", true);
         }
         if (g_DesktopForegroundExe[0])
             ImGui::TextWrapped("前台程序：%s", g_DesktopForegroundExe);
     }
     SettingsUi::EndCard();
 
-    if (SettingsUi::BeginCard("##desktop_behavior", "显示规则",
-                              "不改变现有监测项目和布局")) {
-        SettingsUi::MutedWrapped(
-            "自动隐藏与快捷键或托盘的手动显示/隐藏状态相互独立；"
-            "打开设置面板时 Overlay 保持可见。");
-        SettingsUi::MutedWrapped(
-            "识别依据包含游戏安装路径与前台实时渲染。无法确定时优先保持显示，"
-            "避免把正在启动或加载中的游戏误判为普通应用。");
-        SettingsUi::MutedWrapped(
-            "此模式只控制 Overlay 何时出现，不修改监控项目、功耗功能、"
-            "位置、缩放或游戏加加横向布局。");
-    }
-    SettingsUi::EndCard();
+    SettingsUi::MutedWrapped("自动隐藏保留你的手动显隐选择。托盘菜单可快速开关当前规则。");
 }
 
 static void DrawSettingsHardware(bool& changed)
@@ -10742,7 +10948,10 @@ static void DrawSettingsHardware(bool& changed)
         }
     }
     SettingsUi::EndCard();
+}
 
+static void DrawFrameSources(bool& changed)
+{
     if (SettingsUi::BeginCard(
             "##frame_telemetry", "实验性帧遥测",
             "选择正式 FPS 来源或运行双源对照")) {
@@ -10828,8 +11037,13 @@ static void DrawSettingsHardware(bool& changed)
         }
     }
     SettingsUi::EndCard();
+}
 
+static void DrawDiagnosticTools()
+{
     if (SettingsUi::BeginCard("##hardware_tools", "诊断工具")) {
+        if (ImGui::Button("重新扫描传感器", ImVec2(-1.0f, 0.0f)))
+            RescanPowerSensors();
         if (ImGui::Button("复制诊断摘要", ImVec2(-1.0f, 0.0f)) &&
             !CopyDiagnosticSummaryToClipboard()) {
             MessageBoxA(g_hwnd, "复制诊断摘要失败。", "FPS Overlay",
@@ -10857,49 +11071,77 @@ static void DrawSettingsHardware(bool& changed)
 
 static void DrawSettingsPageContent(bool& changed)
 {
+    const auto& sections = SettingsExperience::Pages[g_settingsPage].sections;
+    if (!sections[0].title.empty()) {
+        const int count = sections[2].title.empty() ? 2 : 3;
+        if (ImGui::BeginTable("##sections", count, ImGuiTableFlags_SizingStretchSame)) {
+            for (int i = 0; i < count; ++i) {
+                ImGui::TableNextColumn();
+                SettingsChoice(sections[i].title.data(), &g_settingsSection, i);
+            }
+            ImGui::EndTable();
+        }
+        ImGui::Spacing();
+    }
     switch (g_settingsPage) {
-    case SETTINGS_MONITOR:  DrawSettingsMonitor(changed); break;
-    case SETTINGS_OVERLAY:  DrawSettingsOverlay(changed); break;
-    case SETTINGS_DESKTOP:  DrawSettingsDesktop(changed); break;
-    case SETTINGS_CONTROL:  DrawSettingsControl(changed); break;
-    case SETTINGS_HARDWARE: DrawSettingsHardware(changed); break;
-    case SETTINGS_FEATURES: changed |= g_FeatureRegistry.DrawSettings(g_FeatureContext); break;
-    case SETTINGS_GAME_REPORT: changed |= g_FeatureRegistry.DrawGameSessionReportPage(g_FeatureContext); break;
-    default:                DrawSettingsHome(changed); break;
+    case SETTINGS_MONITOR: DrawSettingsMonitor(changed); break;
+    case SETTINGS_OVERLAY: DrawSettingsOverlay(changed); break;
+    case SETTINGS_DESKTOP:
+        changed |= g_FeatureRegistry.DrawSettings(g_FeatureContext, g_settingsPage, 0);
+        DrawSettingsDesktop(changed);
+        break;
+    case SETTINGS_GAME:
+        if (g_settingsSection == 0) {
+            DrawGameExclusions(changed);
+            break;
+        }
+        [[fallthrough]];
+    case SETTINGS_ALERTS:
+    case SETTINGS_POWER:
+        changed |= g_FeatureRegistry.DrawSettings(g_FeatureContext, g_settingsPage, g_settingsSection);
+        break;
+    case SETTINGS_GAME_REPORT:
+        changed |= g_FeatureRegistry.DrawGameSessionReportPage(g_FeatureContext);
+        break;
+    case SETTINGS_CONTROL: DrawSettingsControl(changed); break;
+    case SETTINGS_HARDWARE:
+        if (g_settingsSection == 2) DrawDiagnosticTools();
+        else if (g_settingsSection == 1) DrawFrameSources(changed);
+        else DrawSettingsHardware(changed);
+        break;
+    default: DrawSettingsHome(changed); break;
     }
 }
 
 static void DrawSettingsSidebar(bool liveSettings)
 {
-    const bool compact =
-        ImGui::GetIO().DisplaySize.x < 820.0f * g_dpiScale;
-    const float sidebarWidth = 192.0f * g_dpiScale;
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.052f, 0.054f, 0.065f, 1.0f));
+    const float d = g_dpiScale;
+    const bool compact = ImGui::GetIO().DisplaySize.x < 820.0f * d;
+    const float sidebarWidth = (compact ? 168.0f : 204.0f) * d;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, GlassBackdrop::settingsActive
+        ? ImVec4(0.16f, 0.17f, 0.20f, 0.55f) : SettingsUi::Rgb(0x232326));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12*d, 16*d));
     ImGui::BeginChild("##settings_sidebar", ImVec2(sidebarWidth, 0.0f),
-                      ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+                      ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleVar(2);
 
-    const float brandX = ImGui::GetCursorPosX();
-    const float brandY = ImGui::GetCursorPosY();
-    const ImVec2 brandScreen = ImGui::GetCursorScreenPos();
-    ImDrawList* sidebarDraw = ImGui::GetWindowDrawList();
-    sidebarDraw->AddRectFilled(
-        brandScreen,
-        ImVec2(brandScreen.x + 3.0f * g_dpiScale,
-               brandScreen.y + 35.0f * g_dpiScale),
-        IM_COL32(13, 156, 235, 255));
-
-    ImGui::SetCursorPos(ImVec2(brandX + 11.0f * g_dpiScale, brandY));
-    ImGui::SetWindowFontScale(compact ? 1.0f : 1.08f);
-    ImGui::TextColored(SettingsUi::TextColor(), "FPS");
-    ImGui::SameLine(0.0f, 4.0f * g_dpiScale);
-    ImGui::TextColored(SettingsUi::Accent(), "OVERLAY");
-    ImGui::SetWindowFontScale(1.0f);
-    ImGui::SetCursorPosX(brandX + 11.0f * g_dpiScale);
+    const ImVec2 brand = ImGui::GetCursorScreenPos();
+    DrawSettingsIcon(ImGui::GetWindowDrawList(), brand, 36*d, SETTINGS_MONITOR, true);
+    ImGui::Dummy(ImVec2(36*d, 36*d));
+    ImGui::SameLine(0, 10*d);
+    ImGui::BeginGroup();
+    ImGui::PushFont(nullptr, (compact ? 16.0f : 19.0f)*d);
+    ImGui::TextUnformatted("FPS Overlay");
+    ImGui::PopFont();
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 6*d);
+    ImGui::PushFont(nullptr, 14*d);
     SettingsUi::Muted("%s", VER_SHORT_STRING);
-    ImGui::SetCursorPosY(brandY + 42.0f * g_dpiScale);
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
+    ImGui::PopFont();
+    ImGui::EndGroup();
+    const bool shortWindow = ImGui::GetIO().DisplaySize.y < 560*d;
+    if (!shortWindow)
+        ImGui::Spacing();
 
     if (!liveSettings) {
         const bool sensorsBusy =
@@ -10916,36 +11158,80 @@ static void DrawSettingsSidebar(bool liveSettings)
         ImGui::Spacing();
     }
 
-    SettingsUi::SearchField("##settings_search", "搜索设置...",
-                            g_settingsSearch, sizeof(g_settingsSearch));
-    ImGui::Spacing();
-    size_t matchedPages = 0;
-    for (size_t page = 0; page < SettingsExperience::Pages.size(); ++page) {
+    bool submit = false;
+    SettingsUi::SearchField("##settings_search", "搜索设置",
+                            g_settingsSearch, sizeof(g_settingsSearch), &submit);
+    if (!shortWindow)
+        ImGui::Spacing();
+    const float available = ImGui::GetContentRegionAvail().y - (liveSettings ? 40*d : 0);
+    const bool compactRows = available < 380*d;
+    const float gap = (compactRows ? 1.0f : 3.0f)*d;
+    const float groupHeight = (compactRows ? 5.0f : 21.0f)*d;
+    constexpr float pageCount = static_cast<float>(SETTINGS_PAGE_COUNT);
+    const float rowHeight = std::clamp(
+        (available - 3 * (groupHeight + gap)) / pageCount - gap - 0.6f*d,
+        24.0f*d, 40.0f*d);
+    const float listHeight = (std::min)(available, pageCount * (rowHeight + gap + 0.6f*d)
+                                                  + 3 * (groupHeight + gap));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8*d, gap));
+    ImGui::BeginChild("##page_list", ImVec2(0, (std::max)(26*d, listHeight)),
+                      ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    std::string_view group;
+    int chosen = -1;
+    int firstMatch = -1;
+    for (int page = 0; page < SETTINGS_PAGE_COUNT; ++page) {
         if (!SettingsExperience::PageMatches(page, g_settingsSearch))
             continue;
         const auto& entry = SettingsExperience::Pages[page];
-        DrawSettingsNavItem(entry.title, entry.hint, static_cast<int>(page));
-        ++matchedPages;
+        if (firstMatch < 0 || (submit && SettingsExperience::Contains(entry.title, g_settingsSearch) &&
+            !SettingsExperience::Contains(SettingsExperience::Pages[firstMatch].title, g_settingsSearch)))
+            firstMatch = page;
+        if (entry.group != group) {
+            group = entry.group;
+            const ImVec2 pos = ImGui::GetCursorScreenPos();
+            if (compactRows) {
+                ImGui::GetWindowDrawList()->AddLine(ImVec2(pos.x, pos.y+2*d),
+                    ImVec2(pos.x+ImGui::GetContentRegionAvail().x, pos.y+2*d),
+                    ImGui::GetColorU32(SettingsUi::Hairline()));
+            } else {
+                ImGui::PushFont(nullptr, 13*d);
+                ImGui::GetWindowDrawList()->AddText(ImVec2(pos.x+8*d, pos.y+5*d),
+                    ImGui::GetColorU32(SettingsUi::MutedColor()), group.data());
+                ImGui::PopFont();
+            }
+            ImGui::Dummy(ImVec2(1, groupHeight));
+        }
+        if (DrawSettingsNavItem(entry.title, entry.hint, page, rowHeight))
+            chosen = page;
     }
-    if (matchedPages == 0)
-        SettingsUi::MutedWrapped("未找到匹配设置");
+    if (firstMatch < 0)
+        SettingsUi::MutedWrapped("未找到设置，试试“温度”或“电池”。");
+    else if (submit)
+        chosen = firstMatch;
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    if (chosen >= 0)
+        OpenSettingsPage(static_cast<SettingsPageId>(chosen),
+                         SettingsExperience::SearchSection(chosen, g_settingsSearch));
 
-    const float footerHeight = 86.0f * g_dpiScale;
+    const bool showState = ImGui::GetContentRegionAvail().y > 72*d;
+    const float footerHeight = (liveSettings ? (showState ? 72.0f : 34.0f) : 32.0f) * d;
     if (ImGui::GetContentRegionAvail().y > footerHeight)
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
                              ImGui::GetContentRegionAvail().y - footerHeight);
-    ImGui::Separator();
-    const bool overlayActive = g_Mode == MODE_OVERLAY && g_OvlVisible;
-    SettingsUi::Muted("监测状态");
-    ImGui::TextColored(overlayActive ? SettingsUi::Success() : SettingsUi::Warning(),
-                       "%s", overlayActive ? "运行中" :
-                           (g_Mode == MODE_CONFIG ? "尚未启动" : "已隐藏"));
+    if (showState) {
+        const bool active = g_Mode == MODE_OVERLAY && g_OvlVisible;
+        const ImVec2 pos = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(pos.x + 10*d, pos.y + 9*d), 4*d,
+            ImGui::GetColorU32(active ? SettingsUi::Success() : SettingsUi::MutedColor()));
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 22*d);
+        SettingsUi::Muted("%s", active ? "覆盖层已开启" :
+            (g_Mode == MODE_CONFIG ? "覆盖层待启动" : "覆盖层已隐藏"));
+        ImGui::Spacing();
+    }
     if (liveSettings) {
-        if (ImGui::Button("关闭设置", ImVec2(-1.0f, 0.0f))) {
+        if (SettingsUi::PrimaryButton("完成", ImVec2(-1.0f, 32*d)))
             RequestCloseLiveSettings();
-        }
-    } else {
-        SettingsUi::Muted("硬件监控控制台");
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
@@ -11011,9 +11297,9 @@ static void DrawSettingsStatusBar(bool liveSettings)
         rightWidth += ImGui::CalcTextSize(build).x + gap;
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                          ImVec4(0.037f, 0.041f, 0.052f, 1.0f));
+                          SettingsUi::Rgb(0x232326));
     ImGui::PushStyleColor(ImGuiCol_Border,
-                          ImVec4(0.16f, 0.18f, 0.22f, 1.0f));
+                          SettingsUi::Hairline());
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
                         ImVec2(10.0f * g_dpiScale, 4.0f * g_dpiScale));
@@ -11073,46 +11359,40 @@ static void DrawSettingsDashboard(bool liveSettings, bool& changed)
         ImGui::PushFont(g_SettingsFont);
 
     const float statusHeight = SettingsExperience::StatusBarHeight(ImGui::GetFrameHeight(), g_dpiScale);
-    const float statusGap = ImGui::GetStyle().ItemSpacing.y;
     ImGui::BeginChild("##settings_workspace",
-                      ImVec2(0.0f, -(statusHeight + statusGap)),
-                      ImGuiChildFlags_None);
+                      ImVec2(0.0f, -statusHeight),
+                      ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
     DrawSettingsSidebar(liveSettings);
     ImGui::SameLine(0.0f, 0.0f);
-    ImGui::PushID(g_settingsPage);
+    ImGui::PushID(g_settingsPage * 3 + g_settingsSection);
     ImGui::BeginChild("##settings_content", ImVec2(0.0f, 0.0f),
-                      ImGuiChildFlags_AlwaysUseWindowPadding);
-    const float headerWidth = ImGui::GetContentRegionAvail().x;
-    const char* pageTitle = SettingsPageTitle(g_settingsPage);
-    const char* pageDescription = SettingsPageDescription(g_settingsPage);
-    ImGui::SetWindowFontScale(1.16f);
-    ImGui::TextColored(SettingsUi::Accent(), "%s", pageTitle);
-    ImGui::SetWindowFontScale(1.0f);
-    const float inlineHeaderWidth = ImGui::CalcTextSize(pageTitle).x * 1.16f +
-        ImGui::CalcTextSize(pageDescription).x + 28.0f * g_dpiScale;
-    if (inlineHeaderWidth <= headerWidth) {
-        ImGui::SameLine(0.0f, 14.0f * g_dpiScale);
-        ImGui::TextColored(SettingsUi::MutedColor(), "%s", pageDescription);
-    } else {
-        SettingsUi::MutedWrapped("%s", pageDescription);
+                      ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground);
+    ImGui::PushFont(nullptr, 25.0f * g_dpiScale);
+    ImGui::TextUnformatted(SettingsExperience::Pages[g_settingsPage].title);
+    ImGui::PopFont();
+    if (g_settingsPage != SETTINGS_HOME) {
+        SettingsUi::MutedWrapped("%s", SettingsExperience::Pages[g_settingsPage].hint);
+    } else if (liveSettings) {
+        const float buttonWidth = 118.0f * g_dpiScale;
+        const float w = ImGui::GetContentRegionAvail().x;
+        if (w > buttonWidth + ImGui::GetItemRectSize().x + 12.0f * g_dpiScale)
+            ImGui::SameLine(ImGui::GetCursorStartPos().x + w - buttonWidth);
+        if (ImGui::Button(g_OvlVisible ? "恢复覆盖层" : "显示覆盖层", ImVec2(buttonWidth, 0))) {
+            if (g_OvlVisible)
+                QueueOverlayRestore();
+            else
+                SetOverlayVisibility(true, "settings show");
+        }
+        if (g_OvlVisible && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("监控条意外消失时，重新初始化显示。");
     }
-    ImGui::Dummy(ImVec2(0.0f, 2.0f * g_dpiScale));
-    ImDrawList* contentDraw = ImGui::GetWindowDrawList();
-    const ImVec2 railStart = ImGui::GetCursorScreenPos();
-    const float railWidth = ImGui::GetContentRegionAvail().x;
-    contentDraw->AddLine(railStart, ImVec2(railStart.x + railWidth, railStart.y),
-                         IM_COL32(55, 57, 66, 255), 1.0f * g_dpiScale);
-    contentDraw->AddLine(
-        railStart,
-        ImVec2(railStart.x + (std::min)(railWidth, 64.0f * g_dpiScale), railStart.y),
-        IM_COL32(13, 156, 235, 255), 2.0f * g_dpiScale);
-    ImGui::Dummy(ImVec2(railWidth, 1.0f * g_dpiScale));
     ImGui::Spacing();
     DrawSettingsPageContent(changed);
     ImGui::EndChild();
     ImGui::PopID();
     ImGui::EndChild();
 
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y);
     DrawSettingsStatusBar(liveSettings);
     if (g_SettingsFont)
         ImGui::PopFont();
@@ -11131,6 +11411,8 @@ static void DrawLiveSettingsPanel()
     if (g_SettingsFirstFramePending)
         g_SettingsTrace.settingsBeginStartUs = PerfNowUs();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    if (GlassBackdrop::Settings(g_LiveSettingsWindow.hwnd, g_Config.settingsGlass))
+        ImGui::SetNextWindowBgAlpha(0.81f);
     const bool expanded = ImGui::Begin(
         "##live_settings_dashboard", nullptr,
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
@@ -11350,12 +11632,10 @@ static bool ShowLiveSettingsWindow()
 {
     if (g_LiveSettingsWindow.hwnd &&
         IsWindow(g_LiveSettingsWindow.hwnd)) {
+        g_LiveSettingsRestorePending = false;
         g_ShowLiveSettings = true;
         ShowWindow(g_LiveSettingsWindow.hwnd,
-                   IsIconic(g_LiveSettingsWindow.hwnd)
-                       ? SW_RESTORE
-                       : (g_LiveSettingsWasMaximized ? SW_MAXIMIZE
-                                                     : SW_SHOWNORMAL));
+                   IsIconic(g_LiveSettingsWindow.hwnd) ? SW_RESTORE : SW_SHOW);
         SetForegroundWindow(g_LiveSettingsWindow.hwnd);
         return true;
     }
@@ -11512,7 +11792,7 @@ static void RenderLiveSettingsWindow()
     if (traceSettingsFrame)
         g_SettingsTrace.imguiRenderEndUs = PerfNowUs();
 
-    const float clearColor[4] = {0.012f, 0.018f, 0.040f, 1.0f};
+    const float clearColor[4] = {};
     g_LiveSettingsWindow.deviceContext->OMSetRenderTargets(
         1, &g_LiveSettingsWindow.renderTarget, nullptr);
     g_LiveSettingsWindow.deviceContext->ClearRenderTargetView(
@@ -11538,6 +11818,44 @@ static void RenderLiveSettingsWindow()
 // WinMain
 // ═══════════════════════════════════════════════════════════════════════════
 #if defined(FPSOVERLAY_UI_QA)
+static bool RunFullscreenVisibilitySelfTests()
+{
+    const RECT panel = {-2560, 0, 0, 1600};
+    if (!ClientCoversMonitor(panel, panel) ||
+        !ClientCoversMonitor({-2558, 2, -2, 1598}, panel) ||
+        ClientCoversMonitor({-2560, 0, 0, 1516}, panel) ||
+        ClientCoversMonitor({-2560, 60, 0, 1600}, panel))
+        return false;
+    // Called only in the isolated --headless-qa process, before any collectors.
+    g_Config.desktopOnlyMode = true;
+    g_Config.videoFullscreenDetectionEnabled = true;
+    ForegroundSnapshot fg{};
+    fg.pid = 55;
+    fg.knownDesktop = true;
+    fg.fullscreen = true;
+    UpdateDesktopVisibilityDecision(fg);
+    bool ok = !g_FullscreenAutoHidden;
+    fg.fullscreenClient = fg.videoFullscreen = true;
+    g_GameOverlayDisplayActive = true;
+    g_GameOverlayDisplayPid = 44;
+    UpdateDesktopVisibilityDecision(fg);
+    ok = ok && g_FullscreenAutoHidden && g_DesktopVisibilityState == DESKTOP_VISIBILITY_VIDEO_HIDDEN;
+    fg.videoFullscreen = false;
+    UpdateDesktopVisibilityDecision(fg);
+    ok = ok && !g_FullscreenAutoHidden;
+    g_GameOverlayDisplayActive = false;
+    g_GameOverlayDisplayPid = 0;
+    fg.fullscreenClient = false;
+    fg.knownDesktop = false;
+    fg.strongGame = true;
+    UpdateDesktopVisibilityDecision(fg);
+    ok = ok && !g_FullscreenAutoHidden && g_DesktopVisibilityState == DESKTOP_VISIBILITY_GAME;
+    g_Config.desktopOnlyMode = false;
+    g_Config.videoFullscreenDetectionEnabled = false;
+    UpdateDesktopVisibilityDecision({});
+    return ok && !g_FullscreenAutoHidden;
+}
+
 static bool RunDesktopIdentitySelfTest()
 {
     return IsKnownDesktopProcess("GameGuard.des (nProtect GameGuard Launcher)") &&
@@ -11700,11 +12018,28 @@ static bool IsHeadlessQaRequested()
 
 static int RunHeadlessQa()
 {
+    if (!IsTrayActivation(MAKELPARAM(WM_LBUTTONUP, 1)) ||
+        !IsTrayActivation(MAKELPARAM(NIN_SELECT, 1)) ||
+        !IsTrayActivation(NIN_KEYSELECT) || IsTrayActivation(WM_RBUTTONUP) ||
+        IsTrayActivation(WM_CONTEXTMENU) || IsTrayActivation(WM_LBUTTONDOWN))
+        return 224;
+    OverlayDrawSchedule draw;
+    if (!draw.Due(0, draw.desktopUs) || draw.Due(99999, draw.desktopUs) ||
+        !draw.Due(100000, draw.desktopUs) || !draw.Due(105000, draw.gameUs) ||
+        draw.Due(120000, draw.gameUs) || !draw.Due(121000, draw.interactiveUs) ||
+        !draw.Due(121001, draw.interactiveUs) || !draw.Due(130000, draw.occludedUs) ||
+        draw.Due(300000, draw.occludedUs) || !draw.Due(310000, draw.occludedUs, true) ||
+        !draw.Due(9000000, draw.occludedUs) || draw.Due(9000001, draw.occludedUs))
+        return 222;
+    draw.Reset();
+    if (!draw.Due(9000002, draw.desktopUs))
+        return 223;
     if (!RunHeadlessQaCoreSelfTests())
         return 211;
     if (!RunGameRecognitionExclusionSelfTest())
         return 212;
-    if (!RunDesktopIdentitySelfTest())
+    if (!RunDesktopIdentitySelfTest() || !VideoFullscreenDetector::RunSelfTests() ||
+        !RunFullscreenVisibilitySelfTests())
         return 213;
     if (!RunEtwAccumulatorSelfTest())
         return 214;
@@ -11787,7 +12122,57 @@ static int RunOverlayRecoveryQa(HINSTANCE instance)
         if (!SyncOverlayWindowVisibility(g_hwnd, true) ||
             !IsWindowVisible(g_hwnd) || GetForegroundWindow() != foregroundBeforeRestore)
             return 234;
+        if (GlassBackdrop::LegacyTransparency(30) != 38 ||
+            GlassBackdrop::LegacyTransparency(49) != 33 ||
+            GlassBackdrop::LegacyTransparency(100) != 0 ||
+            GlassBackdrop::TintAlpha(0) != 1.f || GlassBackdrop::TintAlpha(100) != 0.f ||
+            GlassBackdrop::BlurWeight(0) != 0 || GlassBackdrop::BlurWeight(100) != 255)
+            return 244;
+        for (int value = 0; value <= 100; ++value) {
+            if (value > 0 && (GlassBackdrop::TintAlpha(value) >= GlassBackdrop::TintAlpha(value - 1) ||
+                              GlassBackdrop::BlurWeight(value) <= GlassBackdrop::BlurWeight(value - 1)))
+                return 248;
+            const float minimum = GlassBackdrop::MinimumTextLuminance(
+                (std::max)(.62f, GlassBackdrop::TintAlpha(value)));
+            for (int i = 0; i < SettingsUi::OverlaySchemeCount; ++i) {
+                const auto palette = SettingsUi::OverlayColors(i);
+                for (const auto& tone : {palette.normal, palette.warning, palette.critical,
+                                         palette.power, palette.network, SettingsUi::MutedColor()}) {
+                    const auto original = ImGui::ColorConvertFloat4ToU32(tone);
+                    const auto adjusted = GlassBackdrop::ReadableColor(original, minimum);
+                    if (GlassBackdrop::Luminance(adjusted) < minimum ||
+                        (GlassBackdrop::Luminance(original) >= minimum && adjusted != original))
+                        return 247;
+                }
+            }
+        }
+        if (GlassBackdrop::PreparePanel(true, 100)) {
+            GlassBackdrop::PlacePanel(g_hwnd, g_overlayBounds);
+            const HWND blur = GlassBackdrop::panel;
+            RECT region{};
+            const LONG_PTR passthrough = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+            if (!IsWindowVisible(blur) || !GetWindowRect(blur, &region) ||
+                region.right - region.left != 45 || region.bottom - region.top != 18 ||
+                (GetWindowLongPtr(blur, GWL_EXSTYLE) & passthrough) != passthrough ||
+                !PtInRect(&region, hit) || GetForegroundWindow() == blur)
+                return 245;
+            for (int strength : {25, 50, 75, 100}) {
+                BYTE weight = 0;
+                if (!GlassBackdrop::PreparePanel(true, strength) ||
+                    GlassBackdrop::panel != blur ||
+                    !GetLayeredWindowAttributes(blur, nullptr, &weight, nullptr) ||
+                    weight != GlassBackdrop::BlurWeight(strength))
+                    return 249;
+            }
+            if (GlassBackdrop::PreparePanel(true, 0) || IsWindowVisible(blur))
+                return 250;
+            if (!GlassBackdrop::PreparePanel(true, 100))
+                return 251;
+            GlassBackdrop::PlacePanel(g_hwnd, g_overlayBounds);
+        }
         SyncOverlayWindowVisibility(g_hwnd, false);
+        if (GlassBackdrop::panel && IsWindowVisible(GlassBackdrop::panel))
+            return 246;
         if (IsWindowVisible(g_hwnd) || SyncOverlayWindowVisibility(g_hwnd, false))
             return 235;
         SyncOverlayWindowVisibility(g_hwnd, true);
@@ -12058,7 +12443,9 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
 
     // ── Check admin privileges (app should always run as admin via manifest) ──
     g_isAdmin = IsRunningAsAdmin();
+#if !defined(FPSOVERLAY_UI_QA)
     ReconcileAutoLaunchTask();
+#endif
 
     if (!CreateDeviceD3D(g_hwnd)) {
         MessageBoxW(g_hwnd, L"DirectX 11 初始化失败。", L"FPS Overlay", MB_OK | MB_ICONERROR);
@@ -12145,6 +12532,11 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
 
     // ── Main loop ──
     MSG msg = {};
+    OverlayDrawSchedule overlayDraw;
+#if defined(FPSOVERLAY_UI_QA)
+    const bool continuousDrawQa = commandLine && strstr(commandLine, "--qa-continuous-draw");
+    unsigned long long qaDrawCount = 0;
+#endif
     ULONGLONG autoSettingsTraceReadyTick = 0;
     bool autoSettingsTraceDone = false;
     ULONGLONG autoTrayTraceReadyTick = 0;
@@ -12157,7 +12549,9 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
                 break;
             }
             if (!msg.hwnd && msg.message == WM_APP_TRAY_COMMAND) {
-                if (msg.wParam == IDM_RESTORE_OVERLAY)
+                if (msg.wParam == IDM_SETTINGS)
+                    QueueShowSettings();
+                else if (msg.wParam == IDM_RESTORE_OVERLAY)
                     QueueOverlayRestore();
                 else if (msg.wParam == IDM_COPY_DIAGNOSTIC_SUMMARY)
                     CopyDiagnosticSummaryToClipboard();
@@ -12309,6 +12703,8 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
             ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
             ImGui::SetNextWindowSize(io.DisplaySize);
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+            if (GlassBackdrop::Settings(g_hwnd, g_Config.settingsGlass))
+                ImGui::SetNextWindowBgAlpha(0.81f);
             ImGui::Begin("##cfg_dashboard", nullptr,
                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                 ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
@@ -12319,7 +12715,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
                 MarkConfigDirty();
             ImGui::End();
             SettingsUi::PopTheme();
-            Present(0.012f, 0.018f, 0.040f, 1.0f);
+            Present(0, 0, 0, 0);
 
 #if 0
             SettingsUi::PushTheme();
@@ -12765,7 +13161,10 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
             if (foregroundNow - s_lastForegroundPoll >= 250) {
                 s_lastForegroundPoll = foregroundNow;
                 const DWORD previousTargetPid = currentPid;
-                const ForegroundSnapshot foreground = CaptureForegroundSnapshot();
+                ForegroundSnapshot foreground = CaptureForegroundSnapshot();
+                // Even a null/shell foreground must invalidate any previous result.
+                foreground.videoFullscreen = g_videoFullscreenDetector.IsVideoFullscreen(
+                    foreground.window, foreground.pid, foreground.exeName, foreground.fullscreenClient);
                 const DWORD fgPid = foreground.pid;
                 bool foregroundBlocksGameTarget = false;
                 const bool foregroundStrongGame =
@@ -12981,10 +13380,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
                 if (powerComparisonRecording && !wasPowerComparisonRecording) {
                     lastCpuTime = now - std::chrono::seconds(10);
                     lastGpuTime = now - std::chrono::seconds(10);
-                    g_comparisonPowerSampleTick.store(
-                        0, std::memory_order_release);
-                    g_comparisonPowerSampleSequence.store(
-                        0, std::memory_order_release);
+                    // Preserve the mailbox tick/sequence pair across recordings.
                 }
                 wasPowerComparisonRecording = powerComparisonRecording;
                 const float refreshSec = powerComparisonRecording
@@ -13022,6 +13418,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
                         if (!pauseHeavySensors) {
                             PollExternalPowerStats();
                             PollWindowsPowerCounters();
+                            g_externalPowerPollTick = GetTickCount64();
                         }
                     }
                     lastGpuTime = now;
@@ -13108,8 +13505,6 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
             // Only respond to CTRL when cursor is hovering over the overlay
             UpdateFeatureContext(gameFps, cpuUsage, ramUsed, ramTotal);
             g_FeatureRegistry.Update(g_FeatureContext);
-            static BrimDeckTelemetry::Publisher brimDeckTelemetry;
-            brimDeckTelemetry.Update(g_FeatureContext);
             LogPowerModelSnapshot(g_FeatureContext);
             if (g_FeatureContext.hasOverlayVisibilityRequest) {
                 SetOverlayVisibility(g_FeatureContext.requestOverlayVisible, "game auto-overlay");
@@ -13143,6 +13538,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
             const bool windowRestored =
                 SyncOverlayWindowVisibility(g_hwnd, effectiveOverlayVisible);
             if (!effectiveOverlayVisible) {
+                overlayDraw.Reset();
                 g_overlayDrag = {};
                 g_isDragging = false;
                 g_OverlayOccludedSince = 0;
@@ -13162,7 +13558,8 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
             const bool refreshDisplay = RefreshOverlayRenderingIfDue();
             if (windowRestored)
                 LogLine("Overlay window restored without activation: hwnd=%p", g_hwnd);
-            if (g_D3DRecoveryPending && !RecoverD3DDevice()) {
+            const bool recoveringDevice = g_D3DRecoveryPending;
+            if (recoveringDevice && !RecoverD3DDevice()) {
                 MsgWaitForMultipleObjectsEx(
                     0, nullptr, 100, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 continue;
@@ -13229,10 +13626,11 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
             // Only show menu if right-click happened while already in interaction mode
             if (ctrlHeld && rightMouseJustPressed) {
                 HMENU m = CreatePopupMenu();
+                AppendMenuW(m, MF_STRING, IDM_SETTINGS, L"打开设置中心");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(m, MF_STRING, IDM_HIDE, L"隐藏覆盖层");
                 AppendMenuW(m, MF_STRING, IDM_RESET_POS, L"重置位置");
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(m, MF_STRING, IDM_SETTINGS, L"设置");
                 AppendMenuW(m, MF_STRING, IDM_EXIT, L"退出");
                 SetForegroundWindow(g_hwnd);
                 int cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -13249,6 +13647,31 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
                     case IDM_SETTINGS: QueueShowSettings();           break;
                     case IDM_EXIT:     g_Pending = CMD_EXIT;           break;
                 }
+            }
+
+            const bool urgentDraw = windowRestored || refreshDisplay || recoveringDevice ||
+                g_overlayForceCornerSnap || g_Pending != CMD_NONE;
+            const bool interactive = ctrlHeld || g_listeningFor != 0 ||
+                (g_ShowLiveSettings && !IsIconic(g_LiveSettingsWindow.hwnd));
+            const bool gameActive = gameMonitor || placementTargetPid != 0;
+            static bool previousLeftDown = false;
+            const bool pressedOnPanel = ctrlKeyDown && cursorOverOverlay && leftMouseDown && !previousLeftDown;
+            previousLeftDown = leftMouseDown;
+            LONGLONG interval = gameActive ? overlayDraw.gameUs : overlayDraw.desktopUs;
+            if (g_OverlayOccludedSince != 0)
+                interval = overlayDraw.occludedUs;
+            else if (interactive)
+                interval = overlayDraw.interactiveUs;
+            const LONGLONG drawNow = PerfNowUs();
+            bool drawDue = overlayDraw.Due(drawNow, interval, urgentDraw || pressedOnPanel);
+#if defined(FPSOVERLAY_UI_QA)
+            drawDue = drawDue || continuousDrawQa;
+#endif
+            if (!drawDue) {
+                const LONGLONG remainingMs = (overlayDraw.nextUs - drawNow + 999) / 1000;
+                const DWORD waitMs = static_cast<DWORD>((std::min)(remainingMs, 16LL));
+                MsgWaitForMultipleObjectsEx(0, nullptr, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                continue;
             }
 
             // ── ImGui frame ──
@@ -13304,9 +13727,6 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
                 }
             }
             
-            static bool previousLeftDown = false;
-            const bool pressedOnPanel = ctrlKeyDown && cursorOverOverlay && leftMouseDown && !previousLeftDown;
-            previousLeftDown = leftMouseDown;
             ImVec2 dragPos(static_cast<float>(g_overlayBounds.left), static_cast<float>(g_overlayBounds.top));
             if (g_overlayForceCornerSnap)
                 g_overlayDrag = {};
@@ -13320,9 +13740,13 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
             ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
             g_overlayForceCornerSnap = false;
 
-            const float opacityPct = (float)g_Config.opacity;
+            const bool glass = g_Config.overlayGlass && !ctrlHeld;
+            const bool showBlur = GlassBackdrop::PreparePanel(
+                glass && g_Config.overlayTransparency > 0, g_Config.overlayBlurStrength);
             const auto overlayPalette = SettingsUi::OverlayColors(g_Config.overlayColorScheme);
-            const float overlayBgAlpha = ctrlHeld ? 1.0f : (opacityPct / 100.f);
+            const float overlayBgAlpha = ctrlHeld ? 1.0f : glass
+                ? GlassBackdrop::TintAlpha(g_Config.overlayTransparency)
+                : g_Config.opacity / 100.f;
             ImGui::SetNextWindowBgAlpha(overlayBgAlpha);
 
             const float ovSc = g_Config.overlayScale / 100.f;
@@ -13348,7 +13772,19 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
                 ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.22f, 0.22f, 0.24f, 0.f));
             }
 
+            if (glass) {
+                ImGui::PushStyleColor(ImGuiCol_WindowBg, GlassBackdrop::Tint());
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, float(GlassBackdrop::cornerRadius));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+            }
             ImGui::Begin("##ovl", nullptr, wf);
+            if (glass) {
+                const ImVec2 p = ImGui::GetWindowPos();
+                const ImVec2 size = ImGui::GetWindowSize();
+                GlassBackdrop::DrawRim(*ImGui::GetWindowDrawList(), p, size);
+                ImGui::PopStyleVar(2);
+                ImGui::PopStyleColor();
+            }
             
             // Update overlay bounds for hit-testing (used for context menu check)
             {
@@ -13414,6 +13850,7 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
                 const ImVec4 yellowC = palette.warning;
                 const ImVec4 blueC = palette.network;
                 const ImU32 bgA = IM_COL32(18, 18, 20, (int)(245 * overlayBgAlpha));
+                bool firstSegment = true;
                 ImDrawList* dl = ImGui::GetWindowDrawList();
 
                 struct GameppVal {
@@ -13435,8 +13872,17 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
                     ImGui::Dummy(ImVec2(width, rowH));
                     ImGui::PopID();
                     ImVec2 q(p.x + width, p.y + rowH);
-                    dl->AddRectFilled(p, q, bgA, 3.f * gpSc);
-                    dl->AddRect(p, q, IM_COL32(230, 244, 255, 28), 3.f * gpSc);
+                    if (!glass) {
+                        dl->AddRectFilled(p, q, bgA, 3.f * gpSc);
+                        dl->AddRect(p, q, IM_COL32(230, 244, 255, 28), 3.f * gpSc);
+                    } else if (!firstSegment) {
+                        // One continuous sheet of glass, without a second fill per metric.
+                        const float divider = p.x - gap * .5f;
+                        const float inset = rowH * .23f;
+                        dl->AddLine({divider, p.y + inset}, {divider, q.y - inset},
+                                    IM_COL32(229, 240, 255, 68));
+                    }
+                    firstSegment = false;
                     float x = p.x + padX;
                     const float y = p.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f;
                     ImFont* font = ImGui::GetFont();
@@ -14391,6 +14837,8 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
                 ImGui::SetWindowFontScale(1.0f);
             }
 
+            if (glass)
+                GlassBackdrop::ProtectText(*ImGui::GetWindowDrawList(), overlayBgAlpha);
             ImGui::End();
 
             if (g_Config.layoutStyle == LAYOUT_STEAM || g_Config.layoutStyle == LAYOUT_GAMEPP) {
@@ -14399,17 +14847,29 @@ int WINAPI WinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE,
             }
 
             Present(0, 0, 0, 0);
+            if (showBlur && !g_D3DRecoveryPending && g_LastOverlayPresentResult == S_OK)
+                GlassBackdrop::PlacePanel(g_hwnd, g_overlayBounds);
+            else
+                GlassBackdrop::HidePanel();
+#if defined(FPSOVERLAY_UI_QA)
+            ++qaDrawCount;
+#endif
             if (!g_isDragging && g_listeningFor == 0)
-                Sleep(g_ShowLiveSettings ? 4 : 12);
+                MsgWaitForMultipleObjectsEx(0, nullptr, g_ShowLiveSettings ? 4 : 12,
+                                            QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
 
     // ═══ Cleanup ═══
+#if defined(FPSOVERLAY_UI_QA)
+    LogLine("QA overlay frames submitted: %llu", qaDrawCount);
+#endif
     g_Running = false;
     if (!SaveConfig(g_Config)) {
         Sleep(100);
         SaveConfig(g_Config);
     }
+    GlassBackdrop::DestroyPanel();
     DestroyLiveSettingsWindow();
     g_videoFullscreenDetector.SetEnabled(false);
     g_FeatureRegistry.Shutdown();
@@ -14451,7 +14911,21 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             g_Running = false;
         }
         return 0;
+    case WM_SETTINGCHANGE:
+    case WM_DWMCOMPOSITIONCHANGED:
+    case WM_THEMECHANGED:
+        GlassBackdrop::dirty = true;
+        break;
+    case WM_SHOWWINDOW:
+        if (!wParam && hWnd == g_hwnd)
+            GlassBackdrop::HidePanel();
+        break;
     case WM_DESTROY:
+        if (hWnd == g_hwnd) {
+            GlassBackdrop::DestroyPanel();
+            if (hWnd == GlassBackdrop::settingsWindow)
+                GlassBackdrop::settingsWindow = nullptr;
+        }
         if (g_commandTargetHwnd.load(std::memory_order_acquire) == hWnd)
             PublishCommandTargetWindow(nullptr);
         if (hWnd == g_hwnd && g_Mode == MODE_OVERLAY && g_Running) {
@@ -14464,6 +14938,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_POWERBROADCAST:
         if (wParam == PBT_APMSUSPEND) {
             g_PowerSuspendTick.store(GetTickCount64(), std::memory_order_release);
+            GlassBackdrop::HidePanel();
             PauseLhwmReadsForSuspend();
             DetachOverlayOwnerWindow("power suspend");
         } else if (wParam == PBT_APMRESUMEAUTOMATIC ||
@@ -14514,6 +14989,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         RebuildUiForDpi(hWnd);
         return 0;
     case WM_SIZE:
+        if (wParam == SIZE_MINIMIZED)
+            GlassBackdrop::HidePanel();
         if (g_pd3dDevice && g_pSwapChain && !g_D3DRecoveryPending &&
             wParam != SIZE_MINIMIZED && LOWORD(lParam) != 0 && HIWORD(lParam) != 0) {
             g_pd3dDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
@@ -14529,10 +15006,16 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         return 0;
     case WM_TRAYICON:
+        if (IsTrayActivation(lParam)) {
+            QueueShowSettings();
+            return 0;
+        }
         if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
             StartSettingsTrace("tray");
             POINT pt; GetCursorPos(&pt);
             HMENU m = CreatePopupMenu();
+            AppendMenuW(m, MF_STRING, IDM_SETTINGS, L"打开设置中心");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             // Show/Hide toggle based on current visibility
             if (g_OvlVisible)
                 AppendMenuW(m, MF_STRING, IDM_HIDE, L"隐藏覆盖层");
@@ -14541,11 +15024,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             AppendMenuW(m,
                         MF_STRING | (g_Config.desktopOnlyMode ? MF_CHECKED
                                                              : MF_UNCHECKED),
-                        IDM_DESKTOP_ONLY, L"仅桌面显示");
+                        IDM_DESKTOP_ONLY, L"启用自动隐藏");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, IDM_RESCAN_SENSORS, L"重新扫描传感器");
             AppendMenuW(m, MF_STRING, IDM_COPY_DIAGNOSTIC_SUMMARY, L"复制诊断摘要");
-            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(m, MF_STRING, IDM_SETTINGS, L"设置");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, MF_STRING, IDM_EXIT, L"退出");
             g_SettingsTrace.foregroundMenuStartUs = PerfNowUs();
@@ -14584,10 +15066,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             // Only show menu if Ctrl is held AND cursor is over the overlay
             if (ctrlHeld && OverlayContainsScreenPoint(hWnd, pt)) {
                 HMENU m = CreatePopupMenu();
+                AppendMenuW(m, MF_STRING, IDM_SETTINGS, L"打开设置中心");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(m, MF_STRING, IDM_HIDE, L"隐藏覆盖层");
                 AppendMenuW(m, MF_STRING, IDM_RESET_POS, L"重置位置");
                 AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(m, MF_STRING, IDM_SETTINGS, L"设置");
                 AppendMenuW(m, MF_STRING, IDM_EXIT, L"退出");
                 SetForegroundWindow(hWnd);
                 int cmd = TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -14619,7 +15102,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_trayDesktopOnlyMode.store(g_Config.desktopOnlyMode,
                                             std::memory_order_relaxed);
                 SaveConfig(g_Config);
-                LogLine("Tray quick option: desktop-only mode %s",
+                LogLine("Tray quick option: auto-hide %s",
                         g_Config.desktopOnlyMode ? "enabled" : "disabled");
                 break;
             case IDM_RESCAN_SENSORS: RescanPowerSensors();         break;
@@ -14725,6 +15208,8 @@ LRESULT CALLBACK LiveSettingsWndProc(HWND hWnd, UINT msg,
             return 0;
         break;
     case WM_NCDESTROY:
+        if (GlassBackdrop::settingsWindow == hWnd)
+            GlassBackdrop::settingsWindow = nullptr;
         if (g_LiveSettingsWindow.hwnd == hWnd)
             g_LiveSettingsWindow.hwnd = nullptr;
         break;
@@ -14745,7 +15230,7 @@ static void InitializeTrayIconData(HWND owner)
     g_nid.hIcon = LoadIcon(g_hInstance, MAKEINTRESOURCE(1));
     if (!g_nid.hIcon)
         g_nid.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
-    lstrcpyW(g_nid.szTip, L"FPS Overlay");
+    lstrcpyW(g_nid.szTip, L"FPS Overlay  ·  单击打开设置，右键显示菜单");
 }
 
 static bool PublishTrayIcon(bool replaceExisting)
@@ -14836,6 +15321,16 @@ LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     switch (msg) {
     case WM_TRAYICON:
+        if (IsTrayActivation(lParam)) {
+            // Shell v4 can deliver both a button release and NIN_SELECT.
+            // Keep window creation on the main thread even during host recovery.
+            static ULONGLONG lastActivation = 0;
+            const ULONGLONG now = GetTickCount64();
+            if ((!lastActivation || now - lastActivation >= 120) &&
+                PostThreadMessageW(g_mainThreadId, WM_APP_TRAY_COMMAND, IDM_SETTINGS, 0))
+                lastActivation = now;
+            return 0;
+        }
         if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
             menuQueueDelayMs = fpsoverlay::time::MessageQueueDelayMs(
                 fpsoverlay::time::MonotonicNowMs(), GetMessageTime());
@@ -14845,6 +15340,8 @@ LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             POINT pt{};
             GetCursorPos(&pt);
             HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"打开设置中心");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             if (g_trayOverlayVisible.load(std::memory_order_relaxed))
                 AppendMenuW(menu, MF_STRING, IDM_HIDE, L"隐藏覆盖层");
             else
@@ -14855,10 +15352,7 @@ LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 MF_STRING |
                     (g_trayDesktopOnlyMode.load(std::memory_order_relaxed)
                          ? MF_CHECKED : MF_UNCHECKED),
-                IDM_DESKTOP_ONLY, L"仅桌面显示");
-            AppendMenuW(menu, MF_STRING, IDM_RESCAN_SENSORS, L"重新扫描传感器");
-            AppendMenuW(menu, MF_STRING, IDM_COPY_DIAGNOSTIC_SUMMARY, L"复制诊断摘要");
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                IDM_DESKTOP_ONLY, L"启用自动隐藏");
             HMENU powerMenu = CreatePopupMenu();
             AppendMenuW(powerMenu,
                         MF_STRING | (g_trayShowSystemPower.load(std::memory_order_relaxed) ? MF_CHECKED : MF_UNCHECKED),
@@ -14873,7 +15367,9 @@ LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                         MF_STRING | (g_trayAllowEstimatedPower.load(std::memory_order_relaxed) ? MF_CHECKED : MF_UNCHECKED),
                         IDM_POWER_ALLOW_ESTIMATE, L"允许估算整机功耗");
             AppendMenuW(menu, MF_POPUP, (UINT_PTR)powerMenu, L"功耗显示");
-            AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"设置");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, IDM_RESCAN_SENSORS, L"重新扫描传感器");
+            AppendMenuW(menu, MF_STRING, IDM_COPY_DIAGNOSTIC_SUMMARY, L"复制诊断摘要");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
 
@@ -14900,7 +15396,7 @@ LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_commandTargetHwnd.load(std::memory_order_acquire);
             if (cmd == IDM_EXIT)
                 PostThreadMessageW(g_mainThreadId, WM_QUIT, 0, 0);
-            else if (cmd == IDM_RESTORE_OVERLAY || cmd == IDM_COPY_DIAGNOSTIC_SUMMARY)
+            else if (cmd == IDM_SETTINGS || cmd == IDM_RESTORE_OVERLAY || cmd == IDM_COPY_DIAGNOSTIC_SUMMARY)
                 PostThreadMessageW(g_mainThreadId, WM_APP_TRAY_COMMAND, (WPARAM)cmd, 0);
             else if (cmd != 0 && IsCurrentProcessCommandWindow(target))
                 PostMessageW(target, WM_APP_TRAY_COMMAND, (WPARAM)cmd, 0);
@@ -14912,7 +15408,7 @@ LRESULT CALLBACK TrayWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     case WM_APP_TRAY_TOOLTIP:
         if (!fpsoverlay::win32::CopyWideString(
-                g_nid.szTip, ARRAYSIZE(g_nid.szTip), L"FPS Overlay")) {
+                g_nid.szTip, ARRAYSIZE(g_nid.szTip), L"FPS Overlay  ·  单击打开设置，右键显示菜单")) {
             LogLine("Tray tooltip copy failed");
         }
         if (!g_trayIconPublished || !Shell_NotifyIconW(NIM_MODIFY, &g_nid))

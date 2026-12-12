@@ -91,6 +91,8 @@ static int RunUiPreviewQa(HINSTANCE instance)
         ImGui::SetNextWindowPos(ImVec2(0, 0));
         ImGui::SetNextWindowSize(io.DisplaySize);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        if (GlassBackdrop::Settings(g_hwnd, g_Config.settingsGlass))
+            ImGui::SetNextWindowBgAlpha(0.81f);
         ImGui::Begin("##cfg_dashboard", nullptr, ImGuiWindowFlags_NoTitleBar |
             ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
             ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
@@ -102,7 +104,7 @@ static int RunUiPreviewQa(HINSTANCE instance)
         ImGui::End();
         SettingsUi::PopTheme();
         ImGui::Render();
-        const float clear[] = {18.0f / 255.0f, 18.0f / 255.0f, 20.0f / 255.0f, 1};
+        const float clear[4] = {};
         g_pd3dDeviceContext->OMSetRenderTargets(1, &g_pRenderTargetView, nullptr);
         g_pd3dDeviceContext->ClearRenderTargetView(g_pRenderTargetView, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());

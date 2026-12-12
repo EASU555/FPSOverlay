@@ -87,11 +87,16 @@ static bool RunMonitoringAlertSelfTests()
 bool RunSettingsExperienceSelfTests()
 {
     using namespace SettingsExperience;
-    if (Pages.size() != 8 ||
-        !PageMatches(2, "透明度") || !PageMatches(2, "gamepp 颜色") ||
-        !PageMatches(2, "排除") || PageMatches(3, "排除") ||
-        !PageMatches(4, "windows 自启") || !PageMatches(5, "presentmon") ||
-        !PageMatches(7, "历史 CSV") || PageMatches(7, "不存在的选项") ||
+    if (Pages.size() != 10 ||
+        !PageMatches(SETTINGS_OVERLAY, "透明度") || !PageMatches(SETTINGS_OVERLAY, "gamepp 颜色") ||
+        !PageMatches(SETTINGS_GAME, "排除") || PageMatches(SETTINGS_OVERLAY, "排除") ||
+        !PageMatches(SETTINGS_DESKTOP, "游戏 自动显示") || !PageMatches(SETTINGS_ALERTS, "温度 FPS") ||
+        !PageMatches(SETTINGS_CONTROL, "windows 自启") || !PageMatches(SETTINGS_HARDWARE, "presentmon") ||
+        !PageMatches(SETTINGS_GAME_REPORT, "历史 CSV") || PageMatches(SETTINGS_GAME_REPORT, "不存在的选项") ||
+        !PageMatches(SETTINGS_POWER, "功耗 CSV") || SearchSection(SETTINGS_POWER, "功耗 CSV") != 2 ||
+        SearchSection(SETTINGS_GAME, "obs") != 1 || SearchSection(SETTINGS_POWER, "实时读数") != 1 ||
+        SearchSection(SETTINGS_HARDWARE, "硬件 PresentMon") != 1 ||
+        SearchSection(SETTINGS_HARDWARE, "PawnIO") != 2 ||
         PageMatches(Pages.size(), "") ||
         !MatchesSearch("  FPS\tGPU\r\n", {"CPU / GPU", "Average Fps"}) ||
         !MatchesSearch("三角洲 delta 2026-10", {"三角洲行动", "DeltaForce.exe", "2026-10-06"}) ||
@@ -101,6 +106,12 @@ bool RunSettingsExperienceSelfTests()
         !Contains("HELldivers2.exe", "helLDIVERS") || Contains("CPU", "GPU"))
         return false;
     for (size_t page = 0; page < Pages.size(); ++page) {
+        for (size_t i = 0; i < Pages[page].sections.size(); ++i) {
+            auto title = Pages[page].sections[i].title;
+            if (!title.empty() && (!PageMatches(page, title) ||
+                SearchSection(page, title) != static_cast<int>(i)))
+                return false;
+        }
         if (!PageMatches(page, "") || !PageMatches(page, Pages[page].title))
             return false;
     }
@@ -226,19 +237,22 @@ bool RunHeadlessQaCoreSelfTests()
         }
     }
     SettingsUi::ApplyModernTheme(theme);
-    if (theme.WindowRounding != 8.0f || theme.FrameRounding != 6.0f ||
-        theme.PopupRounding != 6.0f || theme.GrabRounding != 4.0f ||
-        theme.FramePadding.x != 8.0f || theme.FramePadding.y != 5.0f ||
-        theme.ItemSpacing.x != 10.0f || theme.ItemSpacing.y != 8.0f ||
-        theme.Colors[ImGuiCol_WindowBg].x != 8.0f / 255.0f ||
-        theme.Colors[ImGuiCol_ChildBg].x != 17.0f / 255.0f ||
-        theme.Colors[ImGuiCol_Border].x != 52.0f / 255.0f ||
+    if (theme.WindowRounding != 0.0f || theme.ChildRounding != 12.0f ||
+        theme.FrameRounding != 8.0f || theme.PopupRounding != 12.0f || theme.GrabRounding != 8.0f ||
+        theme.FramePadding.x != 10.0f || theme.FramePadding.y != 6.0f ||
+        theme.ItemSpacing.x != 8.0f || theme.ItemSpacing.y != 8.0f ||
+        !sameColor(theme.Colors[ImGuiCol_WindowBg], SettingsUi::Rgb(0x19191B)) ||
+        !sameColor(theme.Colors[ImGuiCol_ChildBg], SettingsUi::Rgb(0x19191B)) ||
+        !sameColor(theme.Colors[ImGuiCol_Border], SettingsUi::Rgb(0x3A3A3F)) ||
+        (luminance(SettingsUi::MutedColor()) + 0.05) / (luminance(SettingsUi::Surface1()) + 0.05) < 4.5 ||
+        1.05 / (luminance(SettingsUi::Action()) + 0.05) < 4.5 ||
         !theme.AntiAliasedLines || !theme.AntiAliasedFill) {
         return false;
     }
     SettingsUi::ApplyModernTheme(theme, 2.0f);
     SettingsUi::ApplyModernTheme(theme, 2.0f);
-    if (theme.WindowRounding != 16.0f || theme.FramePadding.x != 16.0f ||
+    if (theme.WindowRounding != 0.0f || theme.FramePadding.x != 20.0f ||
+        theme.FrameRounding != 16.0f || theme.ChildRounding != 24.0f ||
         theme.ItemSpacing.y != 16.0f ||
         SettingsUi::FrameTone(60).x != SettingsUi::Success().x ||
         SettingsUi::FrameTone(30).x != SettingsUi::Warning().x ||

@@ -34,6 +34,8 @@ public:
                                    InlineOverlayMetric* output,
                                    size_t capacity) const override;
     bool DrawSettings(FeatureContext& context) override;
+    void DrawLiveReadings(FeatureContext& context);
+    void DrawComparison(const FeatureContext& context);
     void Shutdown() override;
 
 private:
@@ -52,6 +54,8 @@ private:
     };
 
     struct BatteryRateResult {
+        unsigned long long epoch = 0;
+        unsigned long long sampledAtMs = 0;
         bool statusAvailable = false;
         bool idle = false;
         bool hasCharge = false;
@@ -111,6 +115,11 @@ private:
     unsigned long long lastSampleTick_ = 0;
     unsigned long long lastModelSampleTick_ = 0;
     unsigned long long lastSmoothTick_ = 0;
+    unsigned long long lastFusionSequence_ = 0;
+    unsigned long long lastCalibrationSequence_ = 0;
+    unsigned long long lastResumeSequence_ = 0;
+    float lastFusionInputW_ = 0.0f;
+    float transitionSizeW_ = 0.0f;
     bool hasSmoothedPower_ = false;
     float smoothedPowerW_ = 0.0f;
     EstimateSource smoothedSource_ = EstimateSource::None;
@@ -130,6 +139,9 @@ private:
     std::mutex batteryPollMutex_;
     std::condition_variable batteryPollCv_;
     bool batteryPollRequested_ = false;
+    unsigned long long batteryEpoch_ = 0;
+    unsigned long long requestedBatteryEpoch_ = 0;
+    unsigned long long cachedBatteryTick_ = 0;
     bool batteryPollWorkerStarted_ = false;
     std::mutex batteryResultMutex_;
     BatteryRateResult pendingBatteryResult_;

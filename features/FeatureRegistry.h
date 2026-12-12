@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "Feature.h"
+#include "SettingsExperience.h"
 
 struct FeatureSettings {
     bool temperatureAlertEnabled = true;
@@ -64,7 +65,7 @@ public:
     size_t GetInlineOverlayMetrics(const FeatureContext& context,
                                    InlineOverlayMetric* output,
                                    size_t capacity) const;
-    bool DrawSettings(FeatureContext& context);
+    bool DrawSettings(FeatureContext& context, SettingsPageId page, int section);
     bool DrawGameSessionReportPage(FeatureContext& context);
 #if defined(FPSOVERLAY_UI_QA)
     void PrepareUiPreview();

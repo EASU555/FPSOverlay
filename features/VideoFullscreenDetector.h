@@ -6,38 +6,40 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_map>
-#include <vector>
 
-// Background-only media hint used by the desktop visibility policy. It never
-// queries hardware and the render loop only consumes the last completed scan.
+// The UI submits only the current fullscreen candidate. COM and process
+// enumeration stay on the worker. Results belong to one window generation.
 class VideoFullscreenDetector final {
 public:
     VideoFullscreenDetector() = default;
     ~VideoFullscreenDetector();
-
     VideoFullscreenDetector(const VideoFullscreenDetector&) = delete;
     VideoFullscreenDetector& operator=(const VideoFullscreenDetector&) = delete;
 
     void SetEnabled(bool enabled);
-
-    bool IsVideoFullscreen(HWND window, DWORD pid, const char* exeName,
-                           const char* title, const char* className,
-                           bool fullscreen) const;
+    static bool IsMediaApplication(const char* exeName);
+    bool IsVideoFullscreen(HWND window, DWORD pid, const char* exeName, bool fullscreen);
     bool HasActivePlayback(DWORD pid) const;
     bool HasAudioSessionSnapshot() const;
+    const char* Reason() const;
+#if defined(FPSOVERLAY_UI_QA)
+    static bool RunSelfTests();
+#endif
 
 private:
     void WorkerMain();
-    static bool CollectActiveAudioProcesses(std::vector<DWORD>& output);
-    bool HasMatchingAudioSession(DWORD pid) const;
-
     mutable std::mutex mutex_;
     std::condition_variable wakeCv_;
     std::thread worker_;
     bool enabled_ = false;
     bool stopRequested_ = false;
+    HWND window_ = nullptr;
+    DWORD pid_ = 0;
+    std::string exe_;
+    std::string title_;
+    ULONGLONG generation_ = 0;
+    ULONGLONG sampleTick_ = 0;
     bool audioSnapshotValid_ = false;
-    std::vector<DWORD> activeAudioProcessIds_;
-    std::unordered_map<DWORD, DWORD> processParents_;
+    bool playing_ = false;
+    const char* reason_ = "no fullscreen media window";
 };

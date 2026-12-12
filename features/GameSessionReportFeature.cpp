@@ -4672,49 +4672,28 @@ bool GameSessionReportFeature::DrawSettings(FeatureContext&)
         changed = true;
     ImGui::EndDisabled();
 
-    if (impl_->activeSession) {
-        SettingsUi::Status("当前状态：", "正在记录游戏会话", true);
-        SettingsUi::Muted("目标：%s · 已采样 %zu 秒",
-                          impl_->activeSession->processName.c_str(),
-                          impl_->activeSession->samples.size());
-    } else if (impl_->lastCompletedSession) {
-        SettingsUi::Status("最近报告：",
-                           impl_->lastCompletedSession->processName.c_str(), true);
-    } else if (impl_->HasHistory()) {
-        SettingsUi::Status("历史报告：", "已找到本地记录", true);
-    } else {
-        SettingsUi::Status("最近报告：", "暂无记录", false);
-    }
+    if (!impl_->enabled)
+        SettingsUi::Status("记录状态：", "记录已关闭", false);
+    else if (impl_->activeSession)
+        SettingsUi::MutedWrapped("正在记录：%s · 已采样 %zu 秒",
+                                 impl_->activeSession->processName.c_str(),
+                                 impl_->activeSession->samples.size());
+    else if (impl_->candidatePid != 0)
+        SettingsUi::Status("记录状态：", "正在确认游戏目标", false);
+    else
+        SettingsUi::Status("记录状态：", "等待稳定游戏目标", false);
     if (SettingsUi::PrimaryButton("查看最近一次游戏报告", ImVec2(-1.0f, 0.0f)))
         impl_->openRequested.store(true, std::memory_order_release);
     SettingsUi::HelpItem("会话记录说明", "每秒从现有监控缓存采样一次；不会主动查询传感器，也不会改变 Overlay 布局。关闭功能会丢弃尚未结束的会话。");
     return changed;
 }
 
-bool GameSessionReportFeature::DrawReportPage(FeatureContext&)
+bool GameSessionReportFeature::DrawReportPage(FeatureContext& context)
 {
     bool changed = false;
     if (SettingsUi::BeginCard("##game_report_options", "报告设置",
                                "本地记录策略")) {
-        bool featureEnabled = impl_->enabled;
-        if (SettingsUi::CheckboxRow("启用会话报告##report_page", &featureEnabled)) {
-            setEnabled(featureEnabled);
-            changed = true;
-        }
-        ImGui::BeginDisabled(!impl_->enabled);
-        if (SettingsUi::CheckboxRow("结束后自动打开##report_page", &impl_->autoOpen))
-            changed = true;
-        if (SettingsUi::CheckboxRow("自动保存 CSV##report_page", &impl_->saveCsv))
-            changed = true;
-        ImGui::EndDisabled();
-        if (!impl_->enabled)
-            SettingsUi::Status("记录状态：", "记录已关闭", false);
-        else if (impl_->activeSession)
-            SettingsUi::Status("记录状态：", "游戏会话进行中", true);
-        else if (impl_->candidatePid != 0)
-            SettingsUi::Status("记录状态：", "正在确认游戏目标", false);
-        else
-            SettingsUi::Status("记录状态：", "等待稳定游戏目标", false);
+        changed |= DrawSettings(context);
     }
     SettingsUi::EndCard();
 

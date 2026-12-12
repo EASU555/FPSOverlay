@@ -57,6 +57,8 @@ struct FeatureContext {
     unsigned long long powerSensorSampleSequence = 0;
     unsigned long long powerSensorSampleAgeMs = 0;
     bool hasPowerSensorSample = false;
+    bool powerSampleFromComparison = false;
+    bool powerSampleInvalidated = false;
     unsigned long long hardwareSensorSampleAgeMs = 0;
     bool hasHardwareSensorSample = false;
     bool hardwareSensorDataStale = false;
